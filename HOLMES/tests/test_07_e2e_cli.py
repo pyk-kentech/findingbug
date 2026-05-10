@@ -3,6 +3,8 @@ from pathlib import Path
 
 import engine.hsg.builder as hsg_builder
 from engine.cli.run_pipeline import run_pipeline
+from engine.io.events import EventSchemaError
+import pytest
 
 
 def test_run_pipeline_e2e_empty_rules_creates_output_dir_files(tmp_path):
@@ -52,6 +54,202 @@ def test_run_pipeline_e2e_empty_rules_creates_output_dir_files(tmp_path):
     assert on_disk_summary["matches"] == 0
     assert on_disk_matches == []
     assert on_disk_hsg == {"nodes": [], "edges": []}
+
+
+def test_run_pipeline_rejects_raw_darpa_cdm_input(tmp_path):
+    events_path = tmp_path / "raw_darpa.jsonl"
+    rules_path = tmp_path / "rules.yaml"
+    out_dir = tmp_path / "out"
+    events_path.write_text(
+        json.dumps(
+            {
+                "datum": {
+                    "com.bbn.tc.schema.avro.cdm18.Event": {
+                        "uuid": "evt-1",
+                        "typeName": "EVENT_EXECVE",
+                    }
+                }
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rules_path.write_text("rules: []\n", encoding="utf-8")
+
+    with pytest.raises(EventSchemaError, match="canonical event-only JSONL"):
+        run_pipeline(str(events_path), str(rules_path), str(out_dir), progress=False)
+
+
+def test_run_pipeline_full_summary_writes_lightweight_artifacts(tmp_path):
+    events_path = tmp_path / "events.jsonl"
+    rules_path = tmp_path / "rules.yaml"
+    out_dir = tmp_path / "out"
+    events_path.write_text(
+        '{"event_id":"e1","event_type":"proc_to_file","subject":"proc:a","object":"file:x"}\n',
+        encoding="utf-8",
+    )
+    rules_path.write_text("rules: []\n", encoding="utf-8")
+
+    result = run_pipeline(str(events_path), str(rules_path), str(out_dir), output_mode="full-summary")
+
+    assert result["summary"]["output_mode"] == "full-summary"
+    assert (out_dir / "summary.json").exists()
+    assert (out_dir / "alerts.jsonl").exists()
+    assert (out_dir / "magic_family_report.json").exists()
+    assert (out_dir / "story_report.json").exists()
+    assert not (out_dir / "matches.json").exists()
+    assert not (out_dir / "hsg.json").exists()
+    assert "alert_explanation" in result["summary"]
+    assert result["summary"]["summary_lite_correlation"]["enabled"] is False
+
+
+def test_run_pipeline_full_summary_can_build_lightweight_correlation(tmp_path, monkeypatch):
+    repo_root = Path(__file__).resolve().parents[1]
+    events_path = repo_root / "experiments" / "sample.jsonl"
+    rules_path = repo_root / "rules" / "test_rules.yaml"
+    out_dir = tmp_path / "out"
+    monkeypatch.setenv("HOLMES_FULL_SUMMARY_CORRELATION_MAX_MATCHES", "100")
+
+    result = run_pipeline(
+        str(events_path),
+        str(rules_path),
+        str(out_dir),
+        output_mode="full-summary",
+        apt_alert_threshold=7.0,
+    )
+
+    assert result["summary"]["output_mode"] == "full-summary"
+    assert result["summary"]["summary_lite_correlation"]["enabled"] is True
+    assert result["summary"]["matches"] == 4
+    assert result["summary"]["hsg_edges"] >= 1
+    assert not (out_dir / "matches.json").exists()
+    assert not (out_dir / "hsg.json").exists()
+
+
+def test_run_pipeline_full_summary_adds_campaign_aggregate_alert(tmp_path):
+    events_path = tmp_path / "events.jsonl"
+    rules_path = tmp_path / "rules.yaml"
+    out_dir = tmp_path / "out"
+    events_path.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "event_id": "e1",
+                        "event_type": "event_execute",
+                        "subject": "proc_guid:p1",
+                        "object": "entity:file",
+                        "Image": "/usr/bin/firefox",
+                        "CommandLine": "firefox",
+                        "cdr": {"semantic_relations": [{"relation": "execute", "src": "proc_guid:p1", "dst": "entity:file"}]},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event_id": "e2",
+                        "event_type": "event_sendto",
+                        "subject": "proc_guid:p1",
+                        "object": "ip:128.55.12.10",
+                        "Image": "/usr/bin/firefox",
+                        "CommandLine": "firefox",
+                        "cdr": {"semantic_relations": [{"relation": "connect", "src": "proc_guid:p1", "dst": "ip:128.55.12.10"}]},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event_id": "e3",
+                        "event_type": "event_clone",
+                        "subject": "proc_guid:p1",
+                        "object": "proc_guid:p2",
+                        "Image": "bash",
+                        "CommandLine": "bash",
+                        "TargetImage": "sudo",
+                        "cdr": {"semantic_relations": [{"relation": "spawn", "src": "proc_guid:p1", "dst": "proc_guid:p2"}]},
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rules_path.write_text(
+        "\n".join(
+            [
+                "rules:",
+                "  - rule_id: R_FIREFOX",
+                "    name: firefox",
+                "    apt_stage: Initial Compromise",
+                "    stage: 1",
+                "    severity: 8",
+                "    match_logic:",
+                "      engine: sigma",
+                "      condition:",
+                "        compiled: {type: selector_ref, selector: firefox}",
+                "      selectors:",
+                "        firefox:",
+                "          type: object",
+                "          items:",
+                "            - type: field_match",
+                "              field: Image",
+                "              modifiers: [contains]",
+                "              value: {type: literal, value: firefox}",
+                "  - rule_id: R_CONNECT",
+                "    name: connect",
+                "    apt_stage: Establish Foothold",
+                "    stage: 2",
+                "    severity: 9",
+                "    match_logic:",
+                "      engine: sigma",
+                "      condition:",
+                "        compiled: {type: selector_ref, selector: connect}",
+                "      selectors:",
+                "        connect:",
+                "          type: object",
+                "          items:",
+                "            - type: field_match",
+                "              field: cdr.semantic_relations",
+                "              modifiers: [contains]",
+                "              value: {type: literal, value: connect}",
+                "  - rule_id: R_SUDO",
+                "    name: sudo",
+                "    apt_stage: Privilege Escalation",
+                "    stage: 4",
+                "    severity: 9",
+                "    match_logic:",
+                "      engine: sigma",
+                "      condition:",
+                "        compiled: {type: selector_ref, selector: sudo}",
+                "      selectors:",
+                "        sudo:",
+                "          type: object",
+                "          items:",
+                "            - type: field_match",
+                "              field: TargetImage",
+                "              modifiers: [contains]",
+                "              value: {type: literal, value: sudo}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = run_pipeline(
+        str(events_path),
+        str(rules_path),
+        str(out_dir),
+        output_mode="full-summary",
+        apt_alert_threshold=7.0,
+    )
+    alerts = [json.loads(line) for line in (out_dir / "alerts.jsonl").read_text(encoding="utf-8").splitlines()]
+    campaign = next(alert for alert in alerts if alert["scenario_id"] == "summary-campaign-1")
+
+    assert result["summary"]["alerts"]["count"] >= 1
+    assert {"Initial Compromise", "Establish Foothold", "Privilege Escalation"}.issubset(
+        set(campaign["achieved_stages"])
+    )
+    assert "artifact:firefox" in campaign["core_entities"]
+    assert "artifact:sudo" in campaign["core_entities"]
+    assert "ip:128.55.12.10" in campaign["core_entities"]
 
 
 def test_run_pipeline_sample_with_test_rules_has_expected_matches_and_hsg_relations(tmp_path):

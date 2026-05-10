@@ -222,5 +222,41 @@ def select_cdr_adapter(raw: dict[str, Any]) -> BaseCDRAdapter:
     return GenericCDRAdapter()
 
 
+def _preserve_existing_cdr(raw: dict[str, Any]) -> dict[str, Any] | None:
+    cdr = raw.get("cdr")
+    if not isinstance(cdr, dict):
+        return None
+    relations = cdr.get("semantic_relations")
+    if not isinstance(relations, list):
+        return None
+
+    normalized_relations: list[dict[str, str]] = []
+    for item in relations:
+        if not isinstance(item, dict):
+            continue
+        relation = item.get("relation")
+        src = item.get("src")
+        dst = item.get("dst")
+        if isinstance(relation, str) and isinstance(src, str) and isinstance(dst, str):
+            normalized_relations.append(
+                {
+                    "relation": canonical_relation(relation),
+                    "src": src,
+                    "dst": dst,
+                }
+            )
+    if not normalized_relations:
+        return None
+
+    mapped = dict(raw)
+    mapped_cdr = dict(cdr)
+    mapped_cdr["semantic_relations"] = normalized_relations
+    mapped["cdr"] = mapped_cdr
+    return mapped
+
+
 def map_raw_event_to_cdr(raw: dict[str, Any]) -> dict[str, Any]:
+    preserved = _preserve_existing_cdr(raw)
+    if preserved is not None:
+        return preserved
     return select_cdr_adapter(raw).to_cdr(raw)

@@ -2,8 +2,8 @@ from pathlib import Path
 
 from engine.core.graph import ProvenanceGraph
 from engine.core.matcher import Matcher
-from engine.io.events import Event
-from engine.rules.schema import RuleSet, load_rules_json, load_rules_yaml
+from engine.io.events import Event, normalize_event
+from engine.rules.schema import RuleSet, load_rules, load_rules_json, load_rules_yaml
 
 
 def test_matcher_returns_zero_when_no_rules():
@@ -74,6 +74,74 @@ def test_matcher_generates_one_match_for_event_type_predicate_rule(tmp_path):
 
     assert len(matches) == 1
     assert matches[0].rule_id == "test-event-type"
+    assert matches[0].event_ids == ["e1"]
+
+
+def test_matcher_combines_event_predicate_with_sigma_match_logic(tmp_path):
+    events = [
+        Event(
+            event_id="e1",
+            ts=None,
+            event_type="event_sendto",
+            subject="proc:a",
+            object="ip:203.0.113.10",
+            raw={"event_type": "event_sendto", "Image": "/usr/bin/firefox"},
+        ),
+        Event(
+            event_id="e2",
+            ts=None,
+            event_type="event_sendto",
+            subject="proc:b",
+            object="ip:203.0.113.10",
+            raw={"event_type": "event_sendto", "Image": "/usr/bin/curl"},
+        ),
+        Event(
+            event_id="e3",
+            ts=None,
+            event_type="event_recvfrom",
+            subject="proc:c",
+            object="ip:203.0.113.10",
+            raw={"event_type": "event_recvfrom", "Image": "/usr/bin/firefox"},
+        ),
+    ]
+    graph = ProvenanceGraph()
+    graph.add_events(events)
+
+    rules_path = tmp_path / "rules_event_predicate_and_sigma.yaml"
+    rules_path.write_text(
+        "\n".join(
+            [
+                "rules:",
+                "  - rule_id: sendto-firefox",
+                "    name: sendto firefox",
+                "    event_predicate:",
+                "      event_type: event_sendto",
+                "    match_logic:",
+                "      engine: sigma",
+                "      condition:",
+                "        compiled:",
+                "          type: selector_ref",
+                "          selector: sel_firefox",
+                "      selectors:",
+                "        sel_firefox:",
+                "          type: object",
+                "          items:",
+                "            - type: field_match",
+                "              field: Image",
+                "              modifiers: [contains]",
+                "              value:",
+                "                type: literal",
+                "                value: firefox",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ruleset = load_rules_yaml(rules_path)
+    matches = Matcher().match(graph=graph, ruleset=ruleset, events=events)
+
+    assert len(matches) == 1
+    assert matches[0].rule_id == "sendto-firefox"
     assert matches[0].event_ids == ["e1"]
 
 
@@ -378,3 +446,151 @@ def test_matcher_supports_list_leaf_field_lookup(tmp_path):
 
     assert len(matches) == 1
     assert matches[0].rule_id == "sigma-list-leaf"
+
+
+def test_matcher_supports_numeric_gte_field_match(tmp_path):
+    events = [
+        Event(
+            event_id="small",
+            ts=None,
+            event_type="event_sendto",
+            subject="proc:a",
+            object="ip:1.2.3.4",
+            raw={"bytes_transferred": 999},
+        ),
+        Event(
+            event_id="large",
+            ts=None,
+            event_type="event_sendto",
+            subject="proc:a",
+            object="ip:1.2.3.4",
+            raw={"bytes_transferred": 1000},
+        ),
+    ]
+    graph = ProvenanceGraph()
+    graph.add_events(events)
+    rules_path = tmp_path / "rules_numeric.yaml"
+    rules_path.write_text(
+        "\n".join(
+            [
+                "rules:",
+                "  - rule_id: sigma-numeric-gte",
+                "    name: Numeric gte selector",
+                "    prerequisites: []",
+                "    match_logic:",
+                "      engine: sigma",
+                "      condition:",
+                "        compiled:",
+                "          type: selector_ref",
+                "          selector: large",
+                "      selectors:",
+                "        large:",
+                "          type: object",
+                "          items:",
+                "            - type: field_match",
+                "              field: bytes_transferred",
+                "              modifiers: [gte]",
+                "              value:",
+                "                type: literal",
+                "                value: 1000",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ruleset = load_rules_yaml(rules_path)
+    matches = Matcher().match(graph=graph, ruleset=ruleset, events=events)
+
+    assert [match.event_ids for match in matches] == [["large"]]
+
+
+def test_darpa_rules_match_theia_canonical_process_fields():
+    ruleset = load_rules(Path(__file__).resolve().parents[1] / "rules" / "darpa_tc_e3_rules.yaml")
+    rows = [
+        {
+            "event_id": "theia-firefox",
+            "ts": "1",
+            "event_type": "event_execute",
+            "subject": "proc_guid:parent",
+            "object": "entity:file",
+            "Image": "fluxbox",
+            "CommandLine": "/usr/bin/firefox",
+            "cdr": {"semantic_relations": [{"relation": "execute", "src": "proc_guid:parent", "dst": "entity:file"}]},
+        },
+        {
+            "event_id": "theia-sudo-spawn",
+            "ts": "2",
+            "event_type": "event_clone",
+            "subject": "proc_guid:bash",
+            "object": "proc_guid:sudo",
+            "Image": "-bash",
+            "CommandLine": "-bash",
+            "TargetImage": "sudo",
+            "cdr": {"semantic_relations": [{"relation": "spawn", "src": "proc_guid:bash", "dst": "proc_guid:sudo"}]},
+        },
+        {
+            "event_id": "theia-mmap",
+            "ts": "3",
+            "event_type": "event_mmap",
+            "subject": "proc_guid:sudo",
+            "object": "entity:120D00C0-4A22-D17F-0000-000000000050",
+            "Image": "sudo",
+            "CommandLine": "sudo ./tool",
+            "cdr": {
+                "semantic_relations": [
+                    {"relation": "make_mem_exec", "src": "proc_guid:sudo", "dst": "entity:120D00C0-4A22-D17F-0000-000000000050"}
+                ]
+            },
+        },
+        {
+            "event_id": "theia-firefox-large-send",
+            "ts": "4",
+            "event_type": "event_sendto",
+            "subject": "proc_guid:firefox",
+            "object": "ip:216.163.248.17",
+            "bytes_transferred": 1496,
+            "Image": "/usr/bin/firefox",
+            "CommandLine": "/usr/bin/firefox",
+            "cdr": {"semantic_relations": [{"relation": "write", "src": "proc_guid:firefox", "dst": "ip:216.163.248.17"}]},
+        },
+    ]
+    events = [normalize_event(row, idx) for idx, row in enumerate(rows, start=1)]
+
+    matches = Matcher().match_batch(None, ruleset.rules, events)
+    pairs = {(match.event_ids[0], match.rule_id) for match in matches}
+    entities_by_event = {match.event_ids[0]: set(match.entities) for match in matches}
+
+    assert ("theia-firefox", "DARPA_NGINX_FIREFOX_EXEC") in pairs
+    assert ("theia-sudo-spawn", "DARPA_PRIV_ESC_SU_SUDO") in pairs
+    assert ("theia-mmap", "DARPA_PRIV_ESC_MEM_EXEC") in pairs
+    assert ("theia-firefox-large-send", "DARPA_THEIA_FIREFOX_LARGE_SEND_EXFIL") in pairs
+    assert "artifact:firefox" in entities_by_event["theia-firefox"]
+    assert "artifact:sudo" in entities_by_event["theia-sudo-spawn"]
+    assert "artifact:sudo" in entities_by_event["theia-mmap"]
+
+
+def test_normalize_event_preserves_existing_canonical_cdr_over_adapter_inference():
+    row = {
+        "event_id": "canonical-theia",
+        "ts": "1",
+        "event_type": "event_execute",
+        "subject": "proc_guid:parent",
+        "object": "entity:file",
+        "Image": "fluxbox",
+        "CommandLine": "/usr/bin/firefox",
+        "cdr": {
+            "semantic_relations": [
+                {"relation": "execute", "src": "proc_guid:parent", "dst": "entity:file"}
+            ],
+            "source_type": "darpa/tc/theia",
+            "logsource": {"product": "darpa", "service": "tc", "dataset": "darpa_tc_e3", "ta1": "theia"},
+        },
+    }
+
+    event = normalize_event(row, 1)
+
+    assert event.raw["cdr"]["semantic_relations"] == [
+        {"relation": "execute", "src": "proc_guid:parent", "dst": "entity:file"}
+    ]
+    assert event.raw["cdr"]["source_type"] == "darpa/tc/theia"

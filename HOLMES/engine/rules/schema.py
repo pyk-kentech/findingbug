@@ -43,7 +43,7 @@ class Rule:
     target_types: list[str] = field(default_factory=list)
     prerequisites: list[RulePrerequisite] = field(default_factory=list)
     prerequisite_ast: dict[str, Any] | None = None
-    event_predicate: dict[str, str] | None = None
+    event_predicate: dict[str, Any] | None = None
     match_logic: dict[str, Any] | None = None
     entity_bindings: list[dict[str, Any]] = field(default_factory=list)
     severity: float = 1.0
@@ -104,19 +104,27 @@ def _ensure_prerequisites(value: Any) -> list[RulePrerequisite]:
     return result
 
 
-def _ensure_event_predicate(value: Any) -> dict[str, str] | None:
+def _ensure_event_predicate(value: Any) -> dict[str, Any] | None:
     if value is None:
         return None
     if not isinstance(value, dict):
         raise RuleValidationError("event_predicate must be a mapping")
     if len(value) != 1:
-        raise RuleValidationError("event_predicate supports exactly one key: op or event_type")
+        raise RuleValidationError("event_predicate supports exactly one key: op, event_type, or event_types")
 
     key = next(iter(value.keys()))
-    if key not in {"op", "event_type"}:
-        raise RuleValidationError("event_predicate supports exactly one key: op or event_type")
+    if key not in {"op", "event_type", "event_types"}:
+        raise RuleValidationError("event_predicate supports exactly one key: op, event_type, or event_types")
 
     predicate_value = value.get(key)
+    if key == "event_types":
+        if (
+            not isinstance(predicate_value, list)
+            or not predicate_value
+            or any(not isinstance(item, str) or not item for item in predicate_value)
+        ):
+            raise RuleValidationError("event_predicate.event_types must be a non-empty list[str]")
+        return {key: list(predicate_value)}
     if not isinstance(predicate_value, str) or not predicate_value:
         raise RuleValidationError(f"event_predicate.{key} must be a non-empty string")
     return {key: predicate_value}
