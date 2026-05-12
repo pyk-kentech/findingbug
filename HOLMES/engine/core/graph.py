@@ -525,17 +525,18 @@ class ProvenanceGraph:
             )
         )
         self._provenance_edge_append_time_seconds += time.perf_counter() - provenance_edge_started
-        emitted = self._materialize_edge(-1)
         if self.ancestor_index_mode == "incremental" and propagate_ancestor_delta:
             ancestor_delta_started = time.perf_counter()
             self._propagate_ancestor_distance_delta(src_node, dst_node, edge_type)
             self._ancestor_delta_propagation_time_seconds += time.perf_counter() - ancestor_delta_started
         elif self.ancestor_index_mode != "incremental":
             self._ancestor_index_dirty = True
-        edge_hook_started = time.perf_counter()
-        for hook in self._edge_hooks:
-            hook(emitted)
-        self._edge_hook_time_seconds += time.perf_counter() - edge_hook_started
+        if self._edge_hooks:
+            emitted = self._materialize_edge(-1)
+            edge_hook_started = time.perf_counter()
+            for hook in self._edge_hooks:
+                hook(emitted)
+            self._edge_hook_time_seconds += time.perf_counter() - edge_hook_started
 
     def _inherit_zero_cost_ancestor_state(self, src_node: str, dst_node: str) -> None:
         if self._use_on_demand_ancestor:

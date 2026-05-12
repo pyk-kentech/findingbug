@@ -85,19 +85,20 @@ Status: in progress. The Python matcher now records rule-event candidate counts,
 
 Latest measured profile:
 
-- run dir: `/home/yoonkeun/SIGMA/HOLMES/tmp/theia_canonical_full_summary_rules_v15_batch_profile`
+- run dir: `/home/yoonkeun/SIGMA/HOLMES/tmp/theia_canonical_full_summary_rules_v16_graph_hook_profile`
 - events: `4,812,909`
 - matches: `9,690`
 - alerts: `4`
 - GT result: `stage_status=matched`, `entity_status=partial`, `overall_status=partial`
-- throughput: about `7.1k events/s`
-- matcher time: `46.5s`
-- graph add time: `264.0s`
-- tracker update time: `66.8s`
+- throughput: about `7.0k events/s`
+- matcher time: `47.2s`
+- graph add time: `245.9s`
+- tracker update time: `70.2s`
 - matcher prefilter savings: `42,587,402 / 43,316,181` rule-event pairs, or `98.3%`
 - remaining Sigma evaluations: `728,779`
+- edge hook time: `0.0s` after skipping graph edge-hook materialization when online prereq is disabled
 
-Interpretation: matcher prefiltering and batch precompute are doing useful work; matcher time dropped from `140.4s` to `46.5s`. The biggest measured hotspot is now graph bookkeeping. `graph_add_edge_bookkeeping_time_seconds` is `233.6s`, especially version transition/link bookkeeping. A Rust matcher alone will not reach the `>10k events/s` target unless graph bookkeeping is also addressed.
+Interpretation: matcher prefiltering and batch precompute are doing useful work; matcher time dropped from `140.4s` to about `47s`. Skipping graph hook materialization reduced graph add time from `264.0s` to `245.9s` and edge bookkeeping from `233.6s` to `196.3s`, while preserving the same matches and alerts. The biggest measured hotspot is still graph bookkeeping, especially version transition/link bookkeeping. A Rust matcher alone will not reach the `>10k events/s` target unless graph bookkeeping is also addressed.
 
 ### Current Baseline
 

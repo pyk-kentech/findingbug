@@ -357,7 +357,8 @@ class StreamingEngine:
         self.taint_tracker = TaintTracker(self.graph)
         self.privilege_tracker = PrivilegeTracker(self.graph)
         self.online_index = OnlineIndex()
-        self.graph.register_edge_hook(self._on_graph_edge)
+        if self.use_online_prereq:
+            self.graph.register_edge_hook(self._on_graph_edge)
         self.graph.clear_prune_hooks()
         self.graph.register_prune_hook(self.taint_tracker.cleanup)
         self.graph.register_prune_hook(self.privilege_tracker.cleanup)

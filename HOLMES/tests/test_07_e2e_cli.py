@@ -250,6 +250,7 @@ def test_run_pipeline_full_summary_adds_campaign_aggregate_alert(tmp_path, monke
     assert result["summary"]["alerts"]["count"] >= 1
     perf = result["summary"]["performance_metrics"]
     assert perf["matcher_batch_precompute_enabled"] is True
+    assert perf["graph_edge_hook_time_seconds"] == 0.0
     assert perf["matcher_rule_event_pairs_total"] >= 3
     assert perf["matcher_rule_event_candidates"] >= 3
     assert "matcher_prefilter_saved_ratio" in perf
