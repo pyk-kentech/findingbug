@@ -81,7 +81,23 @@ Keep `summary-campaign-1` for coverage, but add a narrower trace view that is ea
 
 ## Track 2: Performance Improvement
 
-Status: started. The Python matcher now records rule-event candidate counts, event-prefilter savings, Sigma evaluations, and binding attempts in `performance_metrics`. These counters are the basis for deciding whether the next optimization should be compiled prefilter extraction, a tighter matcher index, or a native/Rust path.
+Status: in progress. The Python matcher now records rule-event candidate counts, event-prefilter savings, Sigma evaluations, and binding attempts in `performance_metrics`. THEIA runs also opt into batch matcher precompute via `HOLMES_MATCHER_BATCH_PRECOMPUTE=1`, so the matcher can evaluate each process batch once instead of re-entering the full rule loop per event.
+
+Latest measured profile:
+
+- run dir: `/home/yoonkeun/SIGMA/HOLMES/tmp/theia_canonical_full_summary_rules_v15_batch_profile`
+- events: `4,812,909`
+- matches: `9,690`
+- alerts: `4`
+- GT result: `stage_status=matched`, `entity_status=partial`, `overall_status=partial`
+- throughput: about `7.1k events/s`
+- matcher time: `46.5s`
+- graph add time: `264.0s`
+- tracker update time: `66.8s`
+- matcher prefilter savings: `42,587,402 / 43,316,181` rule-event pairs, or `98.3%`
+- remaining Sigma evaluations: `728,779`
+
+Interpretation: matcher prefiltering and batch precompute are doing useful work; matcher time dropped from `140.4s` to `46.5s`. The biggest measured hotspot is now graph bookkeeping. `graph_add_edge_bookkeeping_time_seconds` is `233.6s`, especially version transition/link bookkeeping. A Rust matcher alone will not reach the `>10k events/s` target unless graph bookkeeping is also addressed.
 
 ### Current Baseline
 
@@ -129,6 +145,11 @@ Reach a stable throughput target above `10k events/s` for THEIA 6r full-summary 
 5. Re-test multiprocessing only after reducing serialization overhead.
    - Larger batches may help only if worker startup and event serialization are controlled.
    - Do not make multi-worker default until measured.
+
+6. Reduce graph bookkeeping overhead.
+   - Profile and optimize version-transition edge creation.
+   - Avoid materializing full edge views when hooks can consume lightweight edge data.
+   - Keep HSG/online-index semantics unchanged; benchmark before and after on THEIA 6r.
 
 ### Acceptance Criteria
 

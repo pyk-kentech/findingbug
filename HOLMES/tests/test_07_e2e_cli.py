@@ -127,7 +127,7 @@ def test_run_pipeline_full_summary_can_build_lightweight_correlation(tmp_path, m
     assert not (out_dir / "hsg.json").exists()
 
 
-def test_run_pipeline_full_summary_adds_campaign_aggregate_alert(tmp_path):
+def test_run_pipeline_full_summary_adds_campaign_aggregate_alert(tmp_path, monkeypatch):
     events_path = tmp_path / "events.jsonl"
     rules_path = tmp_path / "rules.yaml"
     out_dir = tmp_path / "out"
@@ -234,6 +234,9 @@ def test_run_pipeline_full_summary_adds_campaign_aggregate_alert(tmp_path):
         encoding="utf-8",
     )
 
+    monkeypatch.setenv("HOLMES_MATCHER_BATCH_PRECOMPUTE", "1")
+    monkeypatch.setenv("HOLMES_PROCESS_BATCH_SIZE", "3")
+
     result = run_pipeline(
         str(events_path),
         str(rules_path),
@@ -246,6 +249,7 @@ def test_run_pipeline_full_summary_adds_campaign_aggregate_alert(tmp_path):
 
     assert result["summary"]["alerts"]["count"] >= 1
     perf = result["summary"]["performance_metrics"]
+    assert perf["matcher_batch_precompute_enabled"] is True
     assert perf["matcher_rule_event_pairs_total"] >= 3
     assert perf["matcher_rule_event_candidates"] >= 3
     assert "matcher_prefilter_saved_ratio" in perf

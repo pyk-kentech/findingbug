@@ -364,6 +364,7 @@ class StreamingEngine:
         self.graph.register_prune_hook(self.online_index.prune)
         self.matcher = Matcher()
         self.matcher.benign_profile = self.benign_profile
+        self.matcher_batch_precompute = _env_flag_enabled("HOLMES_MATCHER_BATCH_PRECOMPUTE", default=False)
         self.magic_enabled = _env_flag_enabled("HOLMES_MAGIC_ENABLE", default=False)
         self.magic_mode = os.getenv("HOLMES_MAGIC_MODE", "stub").strip().lower() or "stub"
         self.magic_debug_log_path = (
@@ -1104,6 +1105,7 @@ class StreamingEngine:
             "matcher_avg_ms_per_event": (float(self._matcher_time_seconds) * 1000.0 / float(self.stats.events))
             if self.stats.events
             else 0.0,
+            "matcher_batch_precompute_enabled": bool(self.matcher_batch_precompute),
             "matcher_rule_event_pairs_total": int(self._matcher_profile_totals.get("rule_event_pairs_total", 0)),
             "matcher_rule_event_candidates": int(self._matcher_profile_totals.get("rule_event_candidates", 0)),
             "matcher_rule_event_pairs_saved_by_prefilter": int(
@@ -3315,6 +3317,7 @@ class StreamingEngine:
         drop_telemetry: list[dict[str, Any]] | None = None,
         benign_profile_drop_count: int = 0,
         matcher_elapsed_seconds: float = 0.0,
+        matcher_profile: dict[str, int] | None = None,
     ) -> None:
         self.stats.events += 1
         self._record_throughput_sample()
@@ -3348,6 +3351,7 @@ class StreamingEngine:
         graph_elapsed += time.perf_counter() - flush_started
         self._graph_add_time_seconds += graph_elapsed
         self._matcher_time_seconds += float(matcher_elapsed_seconds)
+        self._record_matcher_profile(matcher_profile)
         self._record_binding_drop_telemetry(drop_telemetry or [])
         self.stats.benign_profile_drop_count += int(benign_profile_drop_count)
         self._apply_event_matches(
@@ -3615,6 +3619,36 @@ class StreamingEngine:
             return 0
         if self.native_backend.available and self.native_backend.process_events(events):
             self.native_backend.flush()
+            return len(events)
+        if self.matcher_batch_precompute and len(events) > 1:
+            matcher_started = time.perf_counter()
+            raw_matches = self.matcher.match_batch(graph=None, rules_subset=self.ruleset.rules, events_batch=events)
+            matcher_elapsed = time.perf_counter() - matcher_started
+            matcher_profile = dict(self.matcher.last_match_profile)
+            matches_by_event_id: dict[str, list[TTPMatch]] = defaultdict(list)
+            for match in raw_matches:
+                if match.event_ids:
+                    matches_by_event_id[match.event_ids[0]].append(match)
+            drop_telemetry_by_event_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            benign_profile_drop_count_by_event_id: dict[str, int] = defaultdict(int)
+            for row in self.matcher.last_drop_telemetry:
+                event_id = row.get("event_id")
+                if not isinstance(event_id, str) or not event_id:
+                    continue
+                drop_telemetry_by_event_id[event_id].append(row)
+                if row.get("reason") == "benign_profile_drop":
+                    benign_profile_drop_count_by_event_id[event_id] += 1
+            first_event = True
+            for event in events:
+                self.process_event_with_precomputed_matches(
+                    event,
+                    raw_matches=matches_by_event_id.get(event.event_id, []),
+                    drop_telemetry=drop_telemetry_by_event_id.get(event.event_id, []),
+                    benign_profile_drop_count=benign_profile_drop_count_by_event_id.get(event.event_id, 0),
+                    matcher_elapsed_seconds=matcher_elapsed if first_event else 0.0,
+                    matcher_profile=matcher_profile if first_event else None,
+                )
+                first_event = False
             return len(events)
         for event in events:
             self.process_event(event)
