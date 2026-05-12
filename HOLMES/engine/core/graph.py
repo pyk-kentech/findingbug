@@ -538,6 +538,44 @@ class ProvenanceGraph:
                 hook(emitted)
             self._edge_hook_time_seconds += time.perf_counter() - edge_hook_started
 
+    def _link_prev_version_edge(self, prev_node: str, new_node: str, event: Event) -> None:
+        typed_adjacency_started = time.perf_counter()
+        self.adj_version_transition[prev_node].add(new_node)
+        self.rev_adj_version_transition[new_node].add(prev_node)
+        self._typed_adjacency_add_time_seconds += time.perf_counter() - typed_adjacency_started
+
+        self._union_adj_dirty = True
+        edge_id = self._edge_id_counter
+        self._edge_id_counter += 1
+        runtime_edge_started = time.perf_counter()
+        self.runtime_edges.append(
+            RuntimeEdge(
+                edge_id=edge_id,
+                src=prev_node,
+                dst=new_node,
+                edge_type=EdgeType.VERSION_TRANSITION,
+                relation="prev_version",
+            )
+        )
+        self._runtime_edge_append_time_seconds += time.perf_counter() - runtime_edge_started
+        provenance_edge_started = time.perf_counter()
+        self._provenance_edge_records.append(
+            ProvenanceEdgeRecord(
+                event_id=event.event_id,
+                event_type=event.event_type,
+                ts=event.ts,
+            )
+        )
+        self._provenance_edge_append_time_seconds += time.perf_counter() - provenance_edge_started
+        if self.ancestor_index_mode != "incremental":
+            self._ancestor_index_dirty = True
+        if self._edge_hooks:
+            emitted = self._materialize_edge(-1)
+            edge_hook_started = time.perf_counter()
+            for hook in self._edge_hooks:
+                hook(emitted)
+            self._edge_hook_time_seconds += time.perf_counter() - edge_hook_started
+
     def _inherit_zero_cost_ancestor_state(self, src_node: str, dst_node: str) -> None:
         if self._use_on_demand_ancestor:
             return
@@ -678,14 +716,7 @@ class ProvenanceGraph:
         self._inherit_zero_cost_ancestor_state(prev, new_node)
         self.current_version[entity_id] = new_node
         prev_version_link_started = time.perf_counter()
-        self._link_version_edge(
-            prev,
-            new_node,
-            event,
-            edge_type=EdgeType.VERSION_TRANSITION,
-            relation="prev_version",
-            propagate_ancestor_delta=False,
-        )
+        self._link_prev_version_edge(prev, new_node, event)
         self._bump_entity_prev_version_link_time_seconds += time.perf_counter() - prev_version_link_started
         return new_node
 
