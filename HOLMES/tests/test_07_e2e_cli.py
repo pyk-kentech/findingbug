@@ -5,6 +5,7 @@ import engine.hsg.builder as hsg_builder
 from engine.cli.run_pipeline import run_pipeline
 from engine.io.events import EventSchemaError
 import pytest
+from scripts.render_holmes_text_report import render_report
 
 
 def test_run_pipeline_e2e_empty_rules_creates_output_dir_files(tmp_path):
@@ -250,6 +251,85 @@ def test_run_pipeline_full_summary_adds_campaign_aggregate_alert(tmp_path):
     assert "artifact:firefox" in campaign["core_entities"]
     assert "artifact:sudo" in campaign["core_entities"]
     assert "ip:128.55.12.10" in campaign["core_entities"]
+
+
+def test_render_report_separates_campaign_coverage_from_representative_traces(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "summary.json").write_text(
+        json.dumps(
+            {
+                "events": 100,
+                "rules": 3,
+                "matches": 12,
+                "hsg_nodes": 12,
+                "hsg_edges": 0,
+                "alerts": {"count": 2, "threshold": 7.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    campaign_entities = [
+        "artifact:firefox",
+        "artifact:sudo",
+        "artifact:ssh",
+        "artifact:shell",
+        "ip:10.0.0.1",
+        "ip:10.0.0.2",
+        "ip:10.0.0.3",
+        "ip:10.0.0.4",
+        "ip:10.0.0.5",
+        "ip:10.0.0.6",
+        "proc_guid:p1",
+        "proc_guid:p2",
+        "proc_guid:p3",
+        "proc_guid:p4",
+        "proc_guid:p5",
+        "proc_guid:p6",
+    ]
+    (run_dir / "alerts.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "alert_id": "a-campaign",
+                        "scenario_id": "summary-campaign-1",
+                        "severity_score": 10.0,
+                        "achieved_stages": [
+                            "Initial Compromise",
+                            "Establish Foothold",
+                            "Privilege Escalation",
+                        ],
+                        "core_entities": campaign_entities,
+                        "match_ids": [f"m{i}" for i in range(12)],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "alert_id": "a-trace",
+                        "scenario_id": "scenario-m7",
+                        "severity_score": 9.0,
+                        "achieved_stages": ["Establish Foothold"],
+                        "core_entities": ["artifact:firefox", "ip:10.0.0.1", "proc_guid:p7"],
+                        "match_ids": ["m7"],
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    report = render_report(run_dir, top_k=5)
+
+    assert "Campaign Coverage Finding" in report
+    assert "Representative Trace Findings" in report
+    assert "Representative evidence summary:" in report
+    assert "Full entity list retained in alerts.jsonl." in report
+    assert "1. summary-campaign-1" in report
+    assert "1. scenario-m7" in report
+    assert "External IPs: ip:10.0.0.1, ip:10.0.0.2, ip:10.0.0.3, ip:10.0.0.4, ip:10.0.0.5 (+1 more)" in report
+    assert "Process IDs: proc_guid:p1, proc_guid:p2, proc_guid:p3, proc_guid:p4, proc_guid:p5 (+1 more)" in report
 
 
 def test_run_pipeline_sample_with_test_rules_has_expected_matches_and_hsg_relations(tmp_path):

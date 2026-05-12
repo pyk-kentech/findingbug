@@ -44,6 +44,8 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def _entity_bucket(entity: str) -> str:
+    if entity.startswith("artifact:"):
+        return "artifact"
     if entity.startswith("file:"):
         return "file"
     if entity.startswith("ip:"):
@@ -55,6 +57,19 @@ def _entity_bucket(entity: str) -> str:
 
 def _select_entities(entities: list[str], bucket: str, limit: int) -> list[str]:
     return [entity for entity in entities if _entity_bucket(entity) == bucket][:limit]
+
+
+def _entity_count(entities: list[str], bucket: str) -> int:
+    return sum(1 for entity in entities if _entity_bucket(entity) == bucket)
+
+
+def _format_limited_entities(entities: list[str], bucket: str, limit: int) -> str | None:
+    selected = _select_entities(entities, bucket, limit)
+    if not selected:
+        return None
+    total = _entity_count(entities, bucket)
+    suffix = f" (+{total - len(selected)} more)" if total > len(selected) else ""
+    return f"{', '.join(selected)}{suffix}"
 
 
 def _stage_chain(stages: list[str]) -> str:
@@ -139,6 +154,101 @@ def _dedupe_alerts_by_scenario(alerts: list[dict[str, Any]]) -> list[dict[str, A
     return sorted(best_by_scenario.values(), key=lambda row: float(row.get("severity_score", 0.0)), reverse=True)
 
 
+def _is_campaign_alert(alert: dict[str, Any]) -> bool:
+    return str(alert.get("scenario_id") or "").startswith("summary-campaign-")
+
+
+def _representative_trace_sort_key(alert: dict[str, Any]) -> tuple[int, int, float]:
+    stages = {str(x) for x in alert.get("achieved_stages", [])}
+    entities = [str(x) for x in alert.get("core_entities", []) if isinstance(x, str)]
+    evidence_tokens = sum(1 for entity in entities if entity.startswith("artifact:"))
+    return (len(stages), evidence_tokens, float(alert.get("severity_score", 0.0)))
+
+
+def _append_alert_detail(
+    lines: list[str],
+    alert: dict[str, Any],
+    *,
+    idx: int,
+    story_by_scenario: dict[str, dict[str, Any]],
+    unique_alerts: list[dict[str, Any]],
+) -> None:
+    stages = [str(x) for x in alert.get("achieved_stages", [])]
+    core_entities = [str(x) for x in alert.get("core_entities", []) if isinstance(x, str)]
+    lines.append(f"{idx}. {alert.get('scenario_id', 'unknown')}")
+    lines.append(f"   Severity: {float(alert.get('severity_score', 0.0)):.1f}")
+    artifacts = _format_limited_entities(core_entities, "artifact", 6)
+    files = _format_limited_entities(core_entities, "file", 3)
+    ips = _format_limited_entities(core_entities, "ip", 5)
+    procs = _format_limited_entities(core_entities, "process", 5)
+    if artifacts:
+        lines.append(f"   Evidence artifacts: {artifacts}")
+    if files:
+        lines.append(f"   Files: {files}")
+    if ips:
+        lines.append(f"   External IPs: {ips}")
+    if procs:
+        lines.append(f"   Process IDs: {procs}")
+    lines.append(f"   Match count: {len(alert.get('match_ids', [])):,}")
+    story = story_by_scenario.get(str(alert.get("scenario_id") or ""))
+    if isinstance(story, dict) and story.get("narrative"):
+        lines.append(f"   Interpretation: {story['narrative']}")
+        if story.get("story_class"):
+            lines.append(f"   Story class: {story['story_class']}")
+        if story.get("confidence"):
+            lines.append(f"   Confidence: {story['confidence']}")
+        evidence = story.get("evidence", {})
+        if isinstance(evidence, dict) and evidence.get("interpreted_stages"):
+            lines.append(f"   Interpreted stages: {_stage_chain([str(x) for x in evidence['interpreted_stages']])}")
+        elif isinstance(evidence, dict):
+            lines.append("   Interpreted stages: None")
+        substories = story.get("substories", [])
+        if isinstance(substories, list):
+            for substory in substories[:3]:
+                if not isinstance(substory, dict):
+                    continue
+                label = str(substory.get("label") or substory.get("substory_id") or "substory")
+                sclass = str(substory.get("story_class") or "unknown")
+                mcount = int(substory.get("match_count") or 0)
+                lines.append(f"   Substory: {label} [{sclass}] matches={mcount}")
+        lines.append(f"   Debug raw stages: {_stage_chain(stages)}")
+    else:
+        lines.append(f"   Interpretation: {_interpretation(stages, core_entities)}")
+        lines.append(f"   Debug raw stages: {_stage_chain(stages)}")
+    if alert.get("graph_artifact_path"):
+        lines.append(f"   Graph artifact: {alert['graph_artifact_path']}")
+
+    overlapping: list[str] = []
+    for other in unique_alerts:
+        if other is alert:
+            continue
+        ratio = _overlap_ratio(alert, other)
+        if ratio >= 0.5:
+            overlapping.append(f"{other.get('scenario_id')} ({ratio:.0%} overlap)")
+        if len(overlapping) >= 2:
+            break
+    if overlapping:
+        lines.append(f"   Related alerts: {', '.join(overlapping)}")
+    lines.append("")
+
+
+def _append_representative_evidence_summary(lines: list[str], alert: dict[str, Any]) -> None:
+    stages = [str(x) for x in alert.get("achieved_stages", [])]
+    core_entities = [str(x) for x in alert.get("core_entities", []) if isinstance(x, str)]
+    lines.append("   Representative evidence summary:")
+    lines.append(f"   - Stage coverage: {_stage_chain(stages)}")
+    artifacts = _format_limited_entities(core_entities, "artifact", 8)
+    ips = _format_limited_entities(core_entities, "ip", 5)
+    procs = _format_limited_entities(core_entities, "process", 5)
+    if artifacts:
+        lines.append(f"   - Observable artifacts: {artifacts}")
+    if ips:
+        lines.append(f"   - External IP sample: {ips}")
+    if procs:
+        lines.append(f"   - Process sample: {procs}")
+    lines.append("   - Full entity list retained in alerts.jsonl.")
+
+
 def _ground_truth_view(run_dir: Path) -> list[str]:
     path = run_dir / "gt_json_comparison.json"
     if not path.exists():
@@ -202,63 +312,35 @@ def render_report(run_dir: Path, *, top_k: int) -> str:
     lines.extend(_campaign_view(unique_alerts))
     lines.extend(_ground_truth_view(run_dir))
     lines.append("")
-    lines.append("Top Findings")
+    campaign_alerts = [alert for alert in unique_alerts if _is_campaign_alert(alert)]
+    trace_alerts = [alert for alert in unique_alerts if not _is_campaign_alert(alert)]
 
-    for idx, alert in enumerate(unique_alerts[: max(1, top_k)], start=1):
-        stages = [str(x) for x in alert.get("achieved_stages", [])]
-        core_entities = [str(x) for x in alert.get("core_entities", []) if isinstance(x, str)]
-        lines.append(f"{idx}. {alert.get('scenario_id', 'unknown')}")
-        lines.append(f"   Severity: {float(alert.get('severity_score', 0.0)):.1f}")
-        files = _select_entities(core_entities, "file", 3)
-        ips = _select_entities(core_entities, "ip", 5)
-        procs = _select_entities(core_entities, "process", 5)
-        if files:
-            lines.append(f"   Files: {', '.join(files)}")
-        if ips:
-            lines.append(f"   External IPs: {', '.join(ips)}")
-        if procs:
-            lines.append(f"   Process IDs: {', '.join(procs)}")
-        lines.append(f"   Match count: {len(alert.get('match_ids', [])):,}")
-        story = story_by_scenario.get(str(alert.get("scenario_id") or ""))
-        if isinstance(story, dict) and story.get("narrative"):
-            lines.append(f"   Interpretation: {story['narrative']}")
-            if story.get("story_class"):
-                lines.append(f"   Story class: {story['story_class']}")
-            if story.get("confidence"):
-                lines.append(f"   Confidence: {story['confidence']}")
-            evidence = story.get("evidence", {})
-            if isinstance(evidence, dict) and evidence.get("interpreted_stages"):
-                lines.append(f"   Interpreted stages: {_stage_chain([str(x) for x in evidence['interpreted_stages']])}")
-            elif isinstance(evidence, dict):
-                lines.append("   Interpreted stages: None")
-            substories = story.get("substories", [])
-            if isinstance(substories, list):
-                for substory in substories[:3]:
-                    if not isinstance(substory, dict):
-                        continue
-                    label = str(substory.get("label") or substory.get("substory_id") or "substory")
-                    sclass = str(substory.get("story_class") or "unknown")
-                    mcount = int(substory.get("match_count") or 0)
-                    lines.append(f"   Substory: {label} [{sclass}] matches={mcount}")
-            lines.append(f"   Debug raw stages: {_stage_chain(stages)}")
-        else:
-            lines.append(f"   Interpretation: {_interpretation(stages, core_entities)}")
-            lines.append(f"   Debug raw stages: {_stage_chain(stages)}")
-        if alert.get("graph_artifact_path"):
-            lines.append(f"   Graph artifact: {alert['graph_artifact_path']}")
+    if campaign_alerts:
+        lines.append("Campaign Coverage Finding")
+        for idx, alert in enumerate(campaign_alerts[: max(1, top_k)], start=1):
+            _append_alert_detail(
+                lines,
+                alert,
+                idx=idx,
+                story_by_scenario=story_by_scenario,
+                unique_alerts=unique_alerts,
+            )
+            _append_representative_evidence_summary(lines, alert)
+            lines.append("")
 
-        overlapping: list[str] = []
-        for other in unique_alerts:
-            if other is alert:
-                continue
-            ratio = _overlap_ratio(alert, other)
-            if ratio >= 0.5:
-                overlapping.append(f"{other.get('scenario_id')} ({ratio:.0%} overlap)")
-            if len(overlapping) >= 2:
-                break
-        if overlapping:
-            lines.append(f"   Related alerts: {', '.join(overlapping)}")
+    lines.append("Representative Trace Findings")
+    representative_alerts = sorted(trace_alerts, key=_representative_trace_sort_key, reverse=True)
+    if not representative_alerts:
+        lines.append("- No non-aggregate trace findings crossed the configured threshold.")
         lines.append("")
+    for idx, alert in enumerate(representative_alerts[: max(1, top_k)], start=1):
+        _append_alert_detail(
+            lines,
+            alert,
+            idx=idx,
+            story_by_scenario=story_by_scenario,
+            unique_alerts=unique_alerts,
+        )
 
     return "\n".join(lines).rstrip() + "\n"
 
