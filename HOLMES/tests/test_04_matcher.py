@@ -77,6 +77,41 @@ def test_matcher_generates_one_match_for_event_type_predicate_rule(tmp_path):
     assert matches[0].event_ids == ["e1"]
 
 
+def test_matcher_records_prefilter_profile_for_event_type_predicates(tmp_path):
+    events = [
+        Event(event_id="e1", ts=None, event_type="event_sendto", subject="proc:a", object="ip:1.2.3.4", raw={}),
+        Event(event_id="e2", ts=None, event_type="event_read", subject="proc:a", object="file:x", raw={}),
+    ]
+    graph = ProvenanceGraph()
+    graph.add_events(events)
+
+    rules_path = tmp_path / "rules_profile.yaml"
+    rules_path.write_text(
+        "\n".join(
+            [
+                "rules:",
+                "  - rule_id: sendto-only",
+                "    name: sendto only",
+                "    event_predicate:",
+                "      event_type: event_sendto",
+                "  - rule_id: all-events",
+                "    name: all events",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ruleset = load_rules_yaml(rules_path)
+    matcher = Matcher()
+    matches = matcher.match(graph=graph, ruleset=ruleset, events=events)
+
+    assert len(matches) == 3
+    assert matcher.last_match_profile["rule_event_pairs_total"] == 4
+    assert matcher.last_match_profile["rule_event_candidates"] == 3
+    assert matcher.last_match_profile["rule_event_pairs_saved_by_prefilter"] == 1
+    assert matcher.last_match_profile["matches_emitted"] == 3
+
+
 def test_matcher_combines_event_predicate_with_sigma_match_logic(tmp_path):
     events = [
         Event(

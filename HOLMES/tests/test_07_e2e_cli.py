@@ -245,6 +245,10 @@ def test_run_pipeline_full_summary_adds_campaign_aggregate_alert(tmp_path):
     campaign = next(alert for alert in alerts if alert["scenario_id"] == "summary-campaign-1")
 
     assert result["summary"]["alerts"]["count"] >= 1
+    perf = result["summary"]["performance_metrics"]
+    assert perf["matcher_rule_event_pairs_total"] >= 3
+    assert perf["matcher_rule_event_candidates"] >= 3
+    assert "matcher_prefilter_saved_ratio" in perf
     assert {"Initial Compromise", "Establish Foothold", "Privilege Escalation"}.issubset(
         set(campaign["achieved_stages"])
     )

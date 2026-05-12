@@ -81,6 +81,8 @@ Keep `summary-campaign-1` for coverage, but add a narrower trace view that is ea
 
 ## Track 2: Performance Improvement
 
+Status: started. The Python matcher now records rule-event candidate counts, event-prefilter savings, Sigma evaluations, and binding attempts in `performance_metrics`. These counters are the basis for deciding whether the next optimization should be compiled prefilter extraction, a tighter matcher index, or a native/Rust path.
+
 ### Current Baseline
 
 The current committed path improved full-run throughput to about `4.6k events/s` on THEIA 6r by:

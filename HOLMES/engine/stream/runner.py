@@ -512,6 +512,7 @@ class StreamingEngine:
         self._processing_started_at = time.perf_counter()
         self._throughput_samples: deque[tuple[float, int]] = deque()
         self._matcher_time_seconds = 0.0
+        self._matcher_profile_totals: dict[str, int] = {}
         self._hsg_update_time_seconds = 0.0
         self._hsg_update_call_count = 0
         self._hsg_update_changed_match_count = 0
@@ -1102,6 +1103,19 @@ class StreamingEngine:
             "matcher_time_seconds": float(self._matcher_time_seconds),
             "matcher_avg_ms_per_event": (float(self._matcher_time_seconds) * 1000.0 / float(self.stats.events))
             if self.stats.events
+            else 0.0,
+            "matcher_rule_event_pairs_total": int(self._matcher_profile_totals.get("rule_event_pairs_total", 0)),
+            "matcher_rule_event_candidates": int(self._matcher_profile_totals.get("rule_event_candidates", 0)),
+            "matcher_rule_event_pairs_saved_by_prefilter": int(
+                self._matcher_profile_totals.get("rule_event_pairs_saved_by_prefilter", 0)
+            ),
+            "matcher_sigma_evaluations": int(self._matcher_profile_totals.get("sigma_evaluations", 0)),
+            "matcher_binding_attempts": int(self._matcher_profile_totals.get("binding_attempts", 0)),
+            "matcher_prefilter_saved_ratio": (
+                float(self._matcher_profile_totals.get("rule_event_pairs_saved_by_prefilter", 0))
+                / float(self._matcher_profile_totals.get("rule_event_pairs_total", 0))
+            )
+            if self._matcher_profile_totals.get("rule_event_pairs_total", 0)
             else 0.0,
             "noise_filter_time_seconds": float(self._noise_filter_time_seconds),
             "noise_filter_avg_ms_per_event": (float(self._noise_filter_time_seconds) * 1000.0 / float(self.stats.events))
@@ -1817,6 +1831,13 @@ class StreamingEngine:
             "current_reorder_buffer_depth": int(self.stats.current_reorder_buffer_depth),
             "max_observed_reorder_buffer_depth": int(self.stats.max_observed_reorder_buffer_depth),
         }
+
+    def _record_matcher_profile(self, profile: dict[str, int] | None) -> None:
+        if not profile:
+            return
+        for key, value in profile.items():
+            if isinstance(value, int):
+                self._matcher_profile_totals[key] = int(self._matcher_profile_totals.get(key, 0)) + int(value)
 
     def _record_throughput_sample(self) -> None:
         now = time.perf_counter()
@@ -3272,6 +3293,7 @@ class StreamingEngine:
         matcher_started = time.perf_counter()
         raw_matches = [self._reid_match(m) for m in self.matcher.match(self.graph, self.ruleset, [event])]
         self._matcher_time_seconds += time.perf_counter() - matcher_started
+        self._record_matcher_profile(self.matcher.last_match_profile)
         synthetic_matches = self._generate_synthetic_matches(event=event, node_info=node_info)
         effective_raw_matches = raw_matches + synthetic_matches
         flush_started = time.perf_counter()

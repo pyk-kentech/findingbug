@@ -89,6 +89,7 @@ class Matcher:
         self.last_drop_telemetry: list[dict[str, Any]] = []
         self.benign_profile: BenignProfile | None = None
         self.last_benign_profile_drop_count: int = 0
+        self.last_match_profile: dict[str, int] = {}
         self._compiled_rule_cache: dict[str, _CompiledRule] = {}
 
     @classmethod
@@ -743,6 +744,19 @@ class Matcher:
     ) -> list[TTPMatch]:
         self.last_drop_telemetry = []
         self.last_benign_profile_drop_count = 0
+        profile = {
+            "input_events": len(events),
+            "rules_total": len(rules),
+            "rule_event_pairs_total": len(events) * len(rules),
+            "rule_event_candidates": 0,
+            "rule_event_pairs_saved_by_prefilter": 0,
+            "event_predicate_rules": 0,
+            "sigma_evaluations": 0,
+            "entity_filter_evaluations": 0,
+            "binding_attempts": 0,
+            "matches_emitted": 0,
+        }
+        self.last_match_profile = profile
         if not rules:
             return []
 
@@ -766,6 +780,7 @@ class Matcher:
             use_entity_filters = compiled_rule.use_entity_filters
             candidate_events = events
             if rule.event_predicate:
+                profile["event_predicate_rules"] += 1
                 expected_event_type = rule.event_predicate.get("event_type")
                 expected_event_types = rule.event_predicate.get("event_types")
                 expected_op = rule.event_predicate.get("op")
@@ -790,6 +805,8 @@ class Matcher:
                     else:
                         candidate_ids = {event.event_id for event in candidate_events}
                         candidate_events = [event for event in op_events if event.event_id in candidate_ids]
+            profile["rule_event_candidates"] += len(candidate_events)
+            profile["rule_event_pairs_saved_by_prefilter"] += max(0, len(events) - len(candidate_events))
             for event in candidate_events:
                 event_ctx = event_contexts[event.event_id]
                 if (
@@ -817,9 +834,12 @@ class Matcher:
                         continue
                     if isinstance(expected_event_types, list) and event_ctx.ev_event_type not in set(expected_event_types):
                         continue
+                if isinstance(rule.match_logic, dict):
+                    profile["sigma_evaluations"] += 1
                 if not self._sigma_match(compiled_rule, rule, event_ctx):
                     continue
 
+                profile["entity_filter_evaluations"] += 1
                 if use_entity_filters:
                     if allowed_source_types and event_ctx.source_type not in allowed_source_types:
                         continue
@@ -830,6 +850,7 @@ class Matcher:
                         continue
 
                 bindings, drop_telemetry = self._bind_entity_symbols(rule, event, graph)
+                profile["binding_attempts"] += 1
                 if bindings is None:
                     if drop_telemetry is not None:
                         self.last_drop_telemetry.append(drop_telemetry)
@@ -846,6 +867,7 @@ class Matcher:
                     )
                 )
                 serial += 1
+                profile["matches_emitted"] += 1
 
         return matches
 
