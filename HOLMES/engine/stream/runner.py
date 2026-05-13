@@ -1798,7 +1798,7 @@ class StreamingEngine:
             "process_peak_rss_mb": float(peak_rss_bytes / (1024.0 * 1024.0)),
             "graph_entity_count": len(self.graph.nodes),
             "graph_version_node_count": len(self.graph.version_nodes),
-            "graph_edge_count": len(self.graph.edges),
+            "graph_edge_count": self.graph.edge_count,
             "graph_data_flow_adjacency_count": sum(len(v) for v in self.graph.adj_data_flow.values()),
             "graph_version_transition_adjacency_count": sum(len(v) for v in self.graph.adj_version_transition.values()),
             "graph_semantic_relation_count": len(self.graph.semantic_relations),

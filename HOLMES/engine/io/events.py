@@ -80,6 +80,16 @@ class Event:
     is_memory_object: bool = False
     raw: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if not self.event_type_lower and self.event_type:
+            self.event_type_lower = self.event_type.lower()
+        if not self.subject_state_change and isinstance(self.raw, dict):
+            self.subject_state_change = _is_truthy(self.raw.get("subject_state_change"))
+        if not self.object_state_change and isinstance(self.raw, dict):
+            self.object_state_change = _is_truthy(self.raw.get("object_state_change"))
+        if not self.is_memory_object and self.object:
+            self.is_memory_object = self.object.startswith("mem:")
+
 
 @dataclass(slots=True)
 class EventMeta:

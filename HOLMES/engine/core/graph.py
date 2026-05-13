@@ -128,7 +128,14 @@ class ProvenanceGraph:
         self.rev_adj_data_flow: dict[str, set[str]] = defaultdict(set)
         self.adj_version_transition: dict[str, set[str]] = defaultdict(set)
         self.rev_adj_version_transition: dict[str, set[str]] = defaultdict(set)
+        self._store_runtime_edges = os.getenv("HOLMES_STORE_RUNTIME_EDGES", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
         self.runtime_edges: list[RuntimeEdge] = []
+        self._runtime_edge_count = 0
         self._edges_view = ProvenanceEdgeView(self)
         self.version_nodes: dict[str, VersionedNode] = {}
         self.entity_versions: dict[str, list[str]] = defaultdict(list)
@@ -261,8 +268,14 @@ class ProvenanceGraph:
     def edges(self) -> Sequence[Edge]:
         return self._edges_view
 
+    @property
+    def edge_count(self) -> int:
+        return len(self.runtime_edges) if self._store_runtime_edges else self._runtime_edge_count
+
     def _materialize_edge(self, index: int) -> Edge:
-        runtime_edge = self.runtime_edges[index]
+        return self._materialize_runtime_edge(self.runtime_edges[index])
+
+    def _materialize_runtime_edge(self, runtime_edge: RuntimeEdge) -> Edge:
         src_meta = self.version_nodes.get(runtime_edge.src)
         dst_meta = self.version_nodes.get(runtime_edge.dst)
         return Edge(
@@ -276,6 +289,11 @@ class ProvenanceGraph:
             src_entity=src_meta.entity_id if src_meta is not None else None,
             dst_entity=dst_meta.entity_id if dst_meta is not None else None,
         )
+
+    def _append_runtime_edge(self, edge: RuntimeEdge) -> None:
+        self._runtime_edge_count += 1
+        if self._store_runtime_edges:
+            self.runtime_edges.append(edge)
 
     @staticmethod
     def _native_graph_payload_for_event(event: Event) -> dict:
@@ -527,12 +545,13 @@ class ProvenanceGraph:
             self._typed_adjacency_add_time_seconds += time.perf_counter() - typed_adjacency_started
 
         self._union_adj_dirty = True
-        edge_id = self._edge_id_counter
-        self._edge_id_counter += 1
         if self._detailed_graph_timers:
             runtime_edge_started = time.perf_counter()
-        self.runtime_edges.append(
-            RuntimeEdge(
+        runtime_edge: RuntimeEdge | None = None
+        if self._store_runtime_edges or self._edge_hooks:
+            edge_id = self._edge_id_counter
+            self._edge_id_counter += 1
+            runtime_edge = RuntimeEdge(
                 edge_id=edge_id,
                 src=src_node,
                 dst=dst_node,
@@ -542,7 +561,9 @@ class ProvenanceGraph:
                 edge_type=edge_type,
                 relation=relation,
             )
-        )
+            self._append_runtime_edge(runtime_edge)
+        else:
+            self._runtime_edge_count += 1
         if self._detailed_graph_timers:
             self._runtime_edge_append_time_seconds += time.perf_counter() - runtime_edge_started
         if self.ancestor_index_mode == "incremental" and propagate_ancestor_delta:
@@ -554,7 +575,8 @@ class ProvenanceGraph:
         elif self.ancestor_index_mode != "incremental":
             self._ancestor_index_dirty = True
         if self._edge_hooks:
-            emitted = self._materialize_edge(-1)
+            assert runtime_edge is not None
+            emitted = self._materialize_runtime_edge(runtime_edge)
             if self._detailed_graph_timers:
                 edge_hook_started = time.perf_counter()
             for hook in self._edge_hooks:
@@ -571,12 +593,13 @@ class ProvenanceGraph:
             self._typed_adjacency_add_time_seconds += time.perf_counter() - typed_adjacency_started
 
         self._union_adj_dirty = True
-        edge_id = self._edge_id_counter
-        self._edge_id_counter += 1
         if self._detailed_graph_timers:
             runtime_edge_started = time.perf_counter()
-        self.runtime_edges.append(
-            RuntimeEdge(
+        runtime_edge: RuntimeEdge | None = None
+        if self._store_runtime_edges or self._edge_hooks:
+            edge_id = self._edge_id_counter
+            self._edge_id_counter += 1
+            runtime_edge = RuntimeEdge(
                 edge_id=edge_id,
                 src=prev_node,
                 dst=new_node,
@@ -586,13 +609,16 @@ class ProvenanceGraph:
                 edge_type=EdgeType.VERSION_TRANSITION,
                 relation="prev_version",
             )
-        )
+            self._append_runtime_edge(runtime_edge)
+        else:
+            self._runtime_edge_count += 1
         if self._detailed_graph_timers:
             self._runtime_edge_append_time_seconds += time.perf_counter() - runtime_edge_started
         if self.ancestor_index_mode != "incremental":
             self._ancestor_index_dirty = True
         if self._edge_hooks:
-            emitted = self._materialize_edge(-1)
+            assert runtime_edge is not None
+            emitted = self._materialize_runtime_edge(runtime_edge)
             if self._detailed_graph_timers:
                 edge_hook_started = time.perf_counter()
             for hook in self._edge_hooks:
@@ -1191,11 +1217,7 @@ class ProvenanceGraph:
 
         cutoff = watermark - timedelta(seconds=int(retention_seconds))
 
-        incident_edge_counts_by_version: dict[str, int] = defaultdict(int)
-        for edge in self.runtime_edges:
-            incident_edge_counts_by_version[edge.src] += 1
-            if edge.dst != edge.src:
-                incident_edge_counts_by_version[edge.dst] += 1
+        incident_edge_counts_by_version = self._incident_edge_counts_by_version()
 
         removable_version_nodes: set[str] = set()
         eligible_versions: list[tuple[datetime, str]] = []
@@ -1220,7 +1242,7 @@ class ProvenanceGraph:
                     removable_version_nodes.add(node_id)
 
         current_version_nodes = len(self.version_nodes)
-        current_edges = len(self.edges)
+        current_edges = self.edge_count
         removable_version_estimate = len(removable_version_nodes)
         removable_edge_estimate = sum(incident_edge_counts_by_version.get(node_id, 0) for node_id in removable_version_nodes)
         low_watermark_ratio = min(1.0, max(0.0, float(cap_low_watermark_ratio)))
@@ -1261,14 +1283,18 @@ class ProvenanceGraph:
         if not removable_version_nodes:
             return {"entities_removed": 0, "version_nodes_removed": 0, "edges_removed": 0}
 
-        old_edge_count = len(self.runtime_edges)
+        old_edge_count = self.edge_count
         old_semantic_count = len(self.semantic_relations)
-        kept_runtime_edges: list[RuntimeEdge] = []
-        for edge in self.runtime_edges:
-            if edge.src in removable_version_nodes or edge.dst in removable_version_nodes:
-                continue
-            kept_runtime_edges.append(edge)
-        self.runtime_edges = kept_runtime_edges
+        if self._store_runtime_edges:
+            kept_runtime_edges: list[RuntimeEdge] = []
+            for edge in self.runtime_edges:
+                if edge.src in removable_version_nodes or edge.dst in removable_version_nodes:
+                    continue
+                kept_runtime_edges.append(edge)
+            self.runtime_edges = kept_runtime_edges
+            self._runtime_edge_count = len(self.runtime_edges)
+        else:
+            self._remove_pruned_nodes_from_typed_adjacency(removable_version_nodes)
         for node_id in removable_version_nodes:
             self.version_nodes.pop(node_id, None)
             self._ancestors_by_node.pop(node_id, None)
@@ -1314,7 +1340,11 @@ class ProvenanceGraph:
 
         self._process_ancestor_cache.clear()
         self._path_factor_cache.clear()
-        self._rebuild_adjacency_only_from_current_state()
+        if self._store_runtime_edges:
+            self._rebuild_adjacency_only_from_current_state()
+        else:
+            self._rebuild_union_adjacency_from_typed()
+            self._rebuild_semantic_adjacency()
         self._remove_pruned_nodes_from_indexes(removable_version_nodes)
         removed_entities_payload = set(removable_entities)
         removed_versions_payload = set(removable_version_nodes)
@@ -1323,12 +1353,90 @@ class ProvenanceGraph:
         result = {
             "entities_removed": len(removable_entities),
             "version_nodes_removed": len(removable_version_nodes),
-            "edges_removed": old_edge_count - len(self.runtime_edges),
+            "edges_removed": old_edge_count - self.edge_count,
             "semantic_edges_removed": old_semantic_count - len(self.semantic_relations),
         }
         return result
 
+    def _incident_edge_counts_by_version(self) -> dict[str, int]:
+        incident_edge_counts_by_version: dict[str, int] = defaultdict(int)
+        if self._store_runtime_edges:
+            for edge in self.runtime_edges:
+                incident_edge_counts_by_version[edge.src] += 1
+                if edge.dst != edge.src:
+                    incident_edge_counts_by_version[edge.dst] += 1
+            return incident_edge_counts_by_version
+        for adjacency in (self.adj_data_flow, self.adj_version_transition):
+            for src, nbrs in adjacency.items():
+                incident_edge_counts_by_version[src] += len(nbrs)
+                for dst in nbrs:
+                    if dst != src:
+                        incident_edge_counts_by_version[dst] += 1
+        return incident_edge_counts_by_version
+
+    @staticmethod
+    def _filter_forward_adjacency(
+        adjacency: dict[str, set[str]],
+        removed: set[str],
+    ) -> tuple[dict[str, set[str]], int]:
+        kept_adjacency: dict[str, set[str]] = defaultdict(set)
+        removed_edges = 0
+        for src, nbrs in adjacency.items():
+            if src in removed:
+                removed_edges += len(nbrs)
+                continue
+            kept = {dst for dst in nbrs if dst not in removed}
+            removed_edges += len(nbrs) - len(kept)
+            if kept:
+                kept_adjacency[src] = kept
+        return kept_adjacency, removed_edges
+
+    @staticmethod
+    def _reverse_adjacency(adjacency: dict[str, set[str]]) -> dict[str, set[str]]:
+        reverse: dict[str, set[str]] = defaultdict(set)
+        for src, nbrs in adjacency.items():
+            for dst in nbrs:
+                reverse[dst].add(src)
+        return reverse
+
+    def _remove_pruned_nodes_from_typed_adjacency(self, removed: set[str]) -> None:
+        self.adj_data_flow, data_removed = self._filter_forward_adjacency(self.adj_data_flow, removed)
+        self.adj_version_transition, version_removed = self._filter_forward_adjacency(
+            self.adj_version_transition,
+            removed,
+        )
+        self.rev_adj_data_flow = self._reverse_adjacency(self.adj_data_flow)
+        self.rev_adj_version_transition = self._reverse_adjacency(self.adj_version_transition)
+        self._runtime_edge_count = max(0, self._runtime_edge_count - data_removed - version_removed)
+
+    def _rebuild_union_adjacency_from_typed(self) -> None:
+        self.adj = defaultdict(set)
+        self.rev_adj = defaultdict(set)
+        for adjacency in (self.adj_data_flow, self.adj_version_transition):
+            for src, nbrs in adjacency.items():
+                for dst in nbrs:
+                    if src not in self.version_nodes or dst not in self.version_nodes:
+                        continue
+                    self.adj[src].add(dst)
+                    self.rev_adj[dst].add(src)
+        self._union_adj_dirty = False
+
+    def _rebuild_semantic_adjacency(self) -> None:
+        self.semantic_adj = defaultdict(lambda: defaultdict(set))
+        self.semantic_rev_adj = defaultdict(lambda: defaultdict(set))
+        for relation, src_entity, dst_entity in self.semantic_relations:
+            src_node = self.current_version_node(src_entity)
+            dst_node = self.current_version_node(dst_entity)
+            if not src_node or not dst_node:
+                continue
+            self.semantic_adj[relation][src_node].add(dst_node)
+            self.semantic_rev_adj[relation][dst_node].add(src_node)
+
     def _rebuild_adjacency_only_from_current_state(self) -> None:
+        if not self._store_runtime_edges:
+            self._rebuild_union_adjacency_from_typed()
+            self._rebuild_semantic_adjacency()
+            return
         self.adj = defaultdict(set)
         self.rev_adj = defaultdict(set)
         self.adj_data_flow = defaultdict(set)
@@ -1385,6 +1493,21 @@ class ProvenanceGraph:
         self._ancestor_index_dirty = False
 
     def _rebuild_indexes_from_current_state(self) -> None:
+        data_flow_edges: list[tuple[str, str]] | None = None
+        version_transition_edges: list[tuple[str, str]] | None = None
+        if not self._store_runtime_edges:
+            data_flow_edges = [
+                (src, dst)
+                for src, nbrs in self.adj_data_flow.items()
+                for dst in nbrs
+                if src in self.version_nodes and dst in self.version_nodes
+            ]
+            version_transition_edges = [
+                (src, dst)
+                for src, nbrs in self.adj_version_transition.items()
+                for dst in nbrs
+                if src in self.version_nodes and dst in self.version_nodes
+            ]
         self.adj = defaultdict(set)
         self.rev_adj = defaultdict(set)
         self.adj_data_flow = defaultdict(set)
@@ -1399,22 +1522,41 @@ class ProvenanceGraph:
             for node_id in self.version_nodes:
                 self._ancestors_by_node[node_id] = {node_id}
                 self._min_dist_from_ancestor[node_id] = {node_id: 0}
-        for edge in self.runtime_edges:
-            if edge.src not in self.version_nodes or edge.dst not in self.version_nodes:
-                continue
-            if edge.edge_type == EdgeType.DATA_FLOW:
-                self.adj_data_flow[edge.src].add(edge.dst)
-                self.rev_adj_data_flow[edge.dst].add(edge.src)
-            else:
-                self.adj_version_transition[edge.src].add(edge.dst)
-                self.rev_adj_version_transition[edge.dst].add(edge.src)
-            self.adj[edge.src].add(edge.dst)
-            self.rev_adj[edge.dst].add(edge.src)
-        if not self._use_on_demand_ancestor:
+        if self._store_runtime_edges:
             for edge in self.runtime_edges:
                 if edge.src not in self.version_nodes or edge.dst not in self.version_nodes:
                     continue
-                self._propagate_ancestor_distance_delta(edge.src, edge.dst, edge.edge_type)
+                if edge.edge_type == EdgeType.DATA_FLOW:
+                    self.adj_data_flow[edge.src].add(edge.dst)
+                    self.rev_adj_data_flow[edge.dst].add(edge.src)
+                else:
+                    self.adj_version_transition[edge.src].add(edge.dst)
+                    self.rev_adj_version_transition[edge.dst].add(edge.src)
+                self.adj[edge.src].add(edge.dst)
+                self.rev_adj[edge.dst].add(edge.src)
+        else:
+            for src, dst in data_flow_edges or []:
+                self.adj_data_flow[src].add(dst)
+                self.rev_adj_data_flow[dst].add(src)
+                self.adj[src].add(dst)
+                self.rev_adj[dst].add(src)
+            for src, dst in version_transition_edges or []:
+                self.adj_version_transition[src].add(dst)
+                self.rev_adj_version_transition[dst].add(src)
+                self.adj[src].add(dst)
+                self.rev_adj[dst].add(src)
+            self._runtime_edge_count = len(data_flow_edges or []) + len(version_transition_edges or [])
+        if not self._use_on_demand_ancestor:
+            if self._store_runtime_edges:
+                for edge in self.runtime_edges:
+                    if edge.src not in self.version_nodes or edge.dst not in self.version_nodes:
+                        continue
+                    self._propagate_ancestor_distance_delta(edge.src, edge.dst, edge.edge_type)
+            else:
+                for src, dst in data_flow_edges or []:
+                    self._propagate_ancestor_distance_delta(src, dst, EdgeType.DATA_FLOW)
+                for src, dst in version_transition_edges or []:
+                    self._propagate_ancestor_distance_delta(src, dst, EdgeType.VERSION_TRANSITION)
         for relation, src_entity, dst_entity in self.semantic_relations:
             src_node = self.current_version_node(src_entity)
             dst_node = self.current_version_node(dst_entity)
