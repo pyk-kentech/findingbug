@@ -312,17 +312,25 @@ class ProvenanceGraph:
         self._prune_hooks.clear()
 
     @staticmethod
-    def _semantic_relations_for_event(event: Event) -> list[tuple[str, str, str]]:
-        return list(event.semantic_relations)
+    def _semantic_relations_for_event(event: Event) -> Sequence[tuple[str, str, str]]:
+        return event.semantic_relations
 
     def _register_semantic_edge(self, relation: str, src_entity: str, dst_entity: str) -> None:
-        lookup_started = time.perf_counter()
-        src_node = self.current_version_node(src_entity)
-        dst_node = self.current_version_node(dst_entity)
-        self._semantic_current_version_lookup_time_seconds += time.perf_counter() - lookup_started
+        current_version = self.current_version
+        if self._native_graph_shadow_check_enabled:
+            src_node = self.current_version_node(src_entity)
+            dst_node = self.current_version_node(dst_entity)
+        elif self._detailed_graph_timers:
+            lookup_started = time.perf_counter()
+            src_node = current_version.get(src_entity)
+            dst_node = current_version.get(dst_entity)
+            self._semantic_current_version_lookup_time_seconds += time.perf_counter() - lookup_started
+        else:
+            src_node = current_version.get(src_entity)
+            dst_node = current_version.get(dst_entity)
         if not src_node or not dst_node:
             return
-        self.semantic_relations.append((canonical_relation(relation), src_entity, dst_entity))
+        self.semantic_relations.append((relation, src_entity, dst_entity))
         self.semantic_adj[relation][src_node].add(dst_node)
         self.semantic_rev_adj[relation][dst_node].add(src_node)
 
@@ -445,18 +453,28 @@ class ProvenanceGraph:
     def current_version_node(self, entity_id: str | None) -> str | None:
         if not entity_id:
             return None
-        started = time.perf_counter()
-        try:
-            python_value = self.current_version.get(entity_id)
-            if self._native_graph_shadow_check_enabled:
-                self.flush_pending_native_graph_shadow()
-                self._native_graph_current_version_check_total += 1
-                native_value = self._native_backend.graph_current_version_node(entity_id)
-                if native_value != python_value:
-                    self._native_graph_current_version_mismatch_total += 1
-            return python_value
-        finally:
-            self._current_version_lookup_time_seconds += time.perf_counter() - started
+        if self._detailed_graph_timers:
+            started = time.perf_counter()
+            try:
+                python_value = self.current_version.get(entity_id)
+                if self._native_graph_shadow_check_enabled:
+                    self.flush_pending_native_graph_shadow()
+                    self._native_graph_current_version_check_total += 1
+                    native_value = self._native_backend.graph_current_version_node(entity_id)
+                    if native_value != python_value:
+                        self._native_graph_current_version_mismatch_total += 1
+                return python_value
+            finally:
+                self._current_version_lookup_time_seconds += time.perf_counter() - started
+
+        python_value = self.current_version.get(entity_id)
+        if self._native_graph_shadow_check_enabled:
+            self.flush_pending_native_graph_shadow()
+            self._native_graph_current_version_check_total += 1
+            native_value = self._native_backend.graph_current_version_node(entity_id)
+            if native_value != python_value:
+                self._native_graph_current_version_mismatch_total += 1
+        return python_value
 
     def _ensure_entity(self, entity_id: str) -> str:
         cur = self.current_version.get(entity_id)
@@ -854,9 +872,10 @@ class ProvenanceGraph:
         event_ts_parse_started = time.perf_counter()
         event_dt = event.parsed_ts if event.parsed_ts is not None else self._parse_ts(event.ts)
         self._event_ts_parse_time_seconds += time.perf_counter() - event_ts_parse_started
-        event_semantic_extract_started = time.perf_counter()
+        event_semantic_extract_started = time.perf_counter() if self._detailed_graph_timers else 0.0
         semantic_relations = self._semantic_relations_for_event(event)
-        self._event_semantic_extract_time_seconds += time.perf_counter() - event_semantic_extract_started
+        if self._detailed_graph_timers:
+            self._event_semantic_extract_time_seconds += time.perf_counter() - event_semantic_extract_started
         memory_transition: tuple[str, str] | None = None
         edges_linked_this_event = 0
         if event.is_memory_object:
@@ -975,10 +994,12 @@ class ProvenanceGraph:
             self.process_parents[event.object].add(event.subject)
             self._process_ancestor_cache.clear()
             self._process_parent_update_time_seconds += time.perf_counter() - process_parent_update_started
-        semantic_register_started = time.perf_counter()
-        for relation, semantic_src, semantic_dst in semantic_relations:
-            register_semantic_edge(relation, semantic_src, semantic_dst)
-        self._semantic_register_time_seconds += time.perf_counter() - semantic_register_started
+        if semantic_relations:
+            semantic_register_started = time.perf_counter() if self._detailed_graph_timers else 0.0
+            for relation, semantic_src, semantic_dst in semantic_relations:
+                register_semantic_edge(relation, semantic_src, semantic_dst)
+            if self._detailed_graph_timers:
+                self._semantic_register_time_seconds += time.perf_counter() - semantic_register_started
         self.maybe_switch_to_on_demand_ancestor_mode()
         return_payload_started = time.perf_counter()
         payload = {

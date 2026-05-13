@@ -15,7 +15,7 @@ This plan starts from the committed baseline:
 - events processed: `4,812,909`
 - matches: `9,690`
 - alerts: `4`
-- latest optimized throughput: about `8.0k events/s`
+- latest optimized throughput: about `8.5k events/s`
 - GT result: `stage_status=matched`, `entity_status=partial`, `overall_status=partial`
 
 The `overall_status=partial` is not currently treated as a detector miss. Raw THEIA tarballs, reduced stream, and canonical stream do not expose `allstate`, `drakon`, or `gatech` as meaningful token-boundary entities.
@@ -81,28 +81,29 @@ Keep `summary-campaign-1` for coverage, but add a narrower trace view that is ea
 
 ## Track 2: Performance Improvement
 
-Status: in progress. The Python matcher now records rule-event candidate counts, event-prefilter savings, Sigma evaluations, and binding attempts in `performance_metrics`. THEIA runs also opt into batch matcher precompute via `HOLMES_MATCHER_BATCH_PRECOMPUTE=1`, so the matcher can evaluate each process batch once instead of re-entering the full rule loop per event. Offline runs also skip graph edge-hook materialization, prev-version graph edges use a narrow fast path, edge-level detailed graph timers are opt-in, and runtime/provenance edge storage no longer allocates two records per edge.
+Status: in progress. The Python matcher now records rule-event candidate counts, event-prefilter savings, Sigma evaluations, and binding attempts in `performance_metrics`. THEIA runs also opt into batch matcher precompute via `HOLMES_MATCHER_BATCH_PRECOMPUTE=1`, so the matcher can evaluate each process batch once instead of re-entering the full rule loop per event. Offline runs also skip graph edge-hook materialization, prev-version graph edges use a narrow fast path, detailed graph sub-timers are opt-in, runtime/provenance edge storage no longer allocates two records per edge, and semantic relation registration avoids redundant per-event copying/normalization on the hot path.
 
 Latest measured profile:
 
-- run dir: `/home/yoonkeun/SIGMA/HOLMES/tmp/theia_canonical_full_summary_rules_v20_edge_record_profile_clean`
+- run dir: `/home/yoonkeun/SIGMA/HOLMES/tmp/theia_canonical_full_summary_rules_v21_semantic_profile_clean`
 - events: `4,812,909`
 - matches: `9,690`
 - alerts: `4`
 - GT result: `stage_status=matched`, `entity_status=partial`, `overall_status=partial`
-- throughput: about `8.0k events/s`
-- matcher time: `74.8s`
-- graph add time: `186.3s`
-- tracker update time: `63.0s`
+- throughput: about `8.5k events/s`
+- matcher time: `42.2s`
+- graph add time: `169.6s`
+- tracker update time: `60.8s`
+- hsg update time: `9.8s`
 - matcher prefilter savings: `42,587,402 / 43,316,181` rule-event pairs, or `98.3%`
 - remaining Sigma evaluations: `728,779`
 - edge hook time: `0.0s` after skipping graph edge-hook materialization when online prereq is disabled
 
-Interpretation: matcher prefiltering and batch precompute are doing useful work; matcher time dropped from `140.4s` to tens of seconds depending on run noise. Skipping graph hook materialization reduced graph add time from `264.0s` to `245.9s`; prev-version fast-pathing reduced graph add time to `214.3s`; disabling edge-level detailed timers and unifying runtime/provenance edge storage reduced graph add time further to `186.3s`, while preserving the same matches and alerts. With detailed graph timers disabled, fine-grained edge sub-timers are intentionally incomplete; use total `graph_add_time_seconds` and full-run throughput as the primary performance signals. The biggest remaining hotspot is Python graph/event bookkeeping plus matcher variance. A Rust matcher alone may help, but the `>10k events/s` target likely needs either more graph storage simplification or native graph mutation paths as well.
+Interpretation: matcher prefiltering and batch precompute are doing useful work; matcher time dropped from `140.4s` to tens of seconds depending on run noise. Skipping graph hook materialization reduced graph add time from `264.0s` to `245.9s`; prev-version fast-pathing reduced graph add time to `214.3s`; disabling detailed graph sub-timers and unifying runtime/provenance edge storage reduced graph add time further to `186.3s`; semantic hot-path cleanup reduced graph add time to `169.6s`, while preserving the same matches and alerts. With detailed graph timers disabled, fine-grained graph sub-timers are intentionally incomplete; use total `graph_add_time_seconds` and full-run throughput as the primary performance signals. The biggest remaining hotspot is Python graph/event bookkeeping plus matcher variance. A Rust matcher alone may help, but the `>10k events/s` target likely needs either more graph storage simplification or native graph mutation paths as well.
 
 ### Current Baseline
 
-The current committed path improved full-run throughput to about `8.0k events/s` on THEIA 6r by:
+The current committed path improved full-run throughput to about `8.5k events/s` on THEIA 6r by:
 
 - preserving canonical CDR fields
 - adding numeric field comparators such as `gte`
@@ -112,8 +113,9 @@ The current committed path improved full-run throughput to about `8.0k events/s`
 - evaluating matcher batches once per process batch
 - skipping offline graph edge hooks
 - fast-pathing prev-version graph edge creation
-- making edge-level detailed graph timers opt-in via `HOLMES_GRAPH_DETAILED_TIMERS=1`
+- making detailed graph sub-timers opt-in via `HOLMES_GRAPH_DETAILED_TIMERS=1`
 - storing runtime/provenance edge metadata in one record instead of two
+- avoiding redundant semantic relation list copies and relation canonicalization on the graph hot path
 
 ### Problem
 
