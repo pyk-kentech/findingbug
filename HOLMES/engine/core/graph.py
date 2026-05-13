@@ -427,7 +427,7 @@ class ProvenanceGraph:
         *,
         observed_dt: datetime | None = None,
     ) -> str:
-        started = time.perf_counter()
+        started = time.perf_counter() if self._detailed_graph_timers else 0.0
         next_version = self._version_counter[entity_id] + 1
         self._version_counter[entity_id] = next_version
         node_id = f"{entity_id}#v{next_version}"
@@ -447,7 +447,8 @@ class ProvenanceGraph:
             prev_entity_ts = self._entity_last_seen_ts.get(entity_id)
             if prev_entity_ts is None or observed_dt > prev_entity_ts:
                 self._entity_last_seen_ts[entity_id] = observed_dt
-        self._new_version_node_time_seconds += time.perf_counter() - started
+        if self._detailed_graph_timers:
+            self._new_version_node_time_seconds += time.perf_counter() - started
         return node_id
 
     def current_version_node(self, entity_id: str | None) -> str | None:
@@ -863,6 +864,8 @@ class ProvenanceGraph:
             return None
         if self._native_graph_shadow_enabled:
             self._pending_native_graph_payloads.append(self._native_graph_payload_for_event(event))
+        if not self._detailed_graph_timers:
+            return self._add_event_fast(event)
         ensure_entity = self._ensure_entity
         bump_entity = self._bump_entity
         link_version_edge = self._link_version_edge
@@ -1010,6 +1013,120 @@ class ProvenanceGraph:
         }
         self._add_event_return_payload_time_seconds += time.perf_counter() - return_payload_started
         return payload
+
+    def _add_event_fast(self, event: Event) -> dict[str, str] | None:
+        ensure_entity = self._ensure_entity
+        bump_entity = self._bump_entity
+        link_version_edge = self._link_version_edge
+        current_version = self.current_version
+
+        event_dt = event.parsed_ts if event.parsed_ts is not None else self._parse_ts(event.ts)
+        semantic_relations = self._semantic_relations_for_event(event)
+        memory_transition: tuple[str, str] | None = None
+        edges_linked_this_event = 0
+        if event.is_memory_object:
+            original_object = event.object
+            synchronized_object, memory_transition = self._synchronize_memory_vma(
+                event,
+                semantic_relations=semantic_relations,
+            )
+            event.object = synchronized_object
+            raw = event.raw if isinstance(event.raw, dict) else None
+            cdr = raw.get("cdr") if isinstance(raw, dict) and isinstance(raw.get("cdr"), dict) else None
+            relations = cdr.get("semantic_relations") if isinstance(cdr, dict) and isinstance(cdr.get("semantic_relations"), list) else None
+            if relations is not None:
+                for item in relations:
+                    if isinstance(item, dict) and item.get("dst") == original_object:
+                        item["dst"] = synchronized_object
+            if synchronized_object != original_object:
+                semantic_relations = [
+                    (relation, semantic_src, synchronized_object if semantic_dst == original_object else semantic_dst)
+                    for relation, semantic_src, semantic_dst in semantic_relations
+                ]
+            self._events_with_memory_sync += 1
+
+        src_entity, dst_entity = self._flow_direction(event)
+        ensure_entity(src_entity)
+        ensure_entity(dst_entity)
+        if event_dt is not None:
+            self._entity_last_seen_ts[src_entity] = event_dt
+            self._entity_last_seen_ts[dst_entity] = event_dt
+
+        pre_src = current_version[src_entity]
+        pre_dst = current_version[dst_entity]
+        changed_entities = self._entities_requiring_new_version(event)
+        if dst_entity not in changed_entities:
+            changed_entities.add(dst_entity)
+        changed_count = len(changed_entities)
+        self._changed_entities_total += changed_count
+        self._max_changed_entities = max(self._max_changed_entities, changed_count)
+
+        if changed_count == 1:
+            changed_entity = next(iter(changed_entities))
+            changed_prev = current_version[changed_entity]
+            changed_post = bump_entity(
+                changed_entity,
+                event,
+                event_dt=event_dt,
+                prev_node=changed_prev,
+            )
+            edges_linked_this_event += 1
+            flow_dst = changed_post if changed_entity == dst_entity else pre_dst
+        else:
+            post_by_entity: dict[str, str] = {}
+            prev_by_entity = {entity_id: current_version[entity_id] for entity_id in changed_entities}
+            for entity_id in sorted(changed_entities):
+                post_by_entity[entity_id] = bump_entity(
+                    entity_id,
+                    event,
+                    event_dt=event_dt,
+                    prev_node=prev_by_entity[entity_id],
+                )
+                edges_linked_this_event += 1
+            flow_dst = post_by_entity.get(dst_entity, pre_dst)
+
+        flow_src = pre_src
+        link_version_edge(
+            flow_src,
+            flow_dst,
+            event,
+            edge_type=EdgeType.DATA_FLOW,
+            relation="flow",
+        )
+        edges_linked_this_event += 1
+        if memory_transition is not None:
+            previous_memory_entity, current_memory_entity = memory_transition
+            previous_memory_node = ensure_entity(previous_memory_entity)
+            current_memory_node = current_version[current_memory_entity]
+            if previous_memory_node != current_memory_node:
+                link_version_edge(
+                    previous_memory_node,
+                    current_memory_node,
+                    event,
+                    edge_type=EdgeType.VERSION_TRANSITION,
+                    relation="vma_prev_version",
+                )
+                edges_linked_this_event += 1
+
+        self._edges_linked_total += edges_linked_this_event
+        self._max_edges_linked_in_event = max(self._max_edges_linked_in_event, edges_linked_this_event)
+        if self._path_factor_cache:
+            self._path_factor_cache.clear()
+
+        # Process lineage relation for common-ancestor checks.
+        if event.event_type_lower in {"proc_to_proc", "fork"} and self._is_process_node(event.subject) and self._is_process_node(event.object):
+            self.process_parents[event.object].add(event.subject)
+            self._process_ancestor_cache.clear()
+        if semantic_relations:
+            for relation, semantic_src, semantic_dst in semantic_relations:
+                self._register_semantic_edge(relation, semantic_src, semantic_dst)
+        self.maybe_switch_to_on_demand_ancestor_mode()
+        return {
+            "flow_src_version": flow_src,
+            "flow_dst_version": flow_dst,
+            "subject_node_id": current_version[event.subject],
+            "object_node_id": current_version[event.object],
+        }
 
     def nodes_on_shortest_version_path(self, src: str, dst: str) -> set[str]:
         version_path = self._shortest_version_path(src, dst)
