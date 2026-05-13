@@ -71,17 +71,13 @@ class Edge:
 
 
 @dataclass(slots=True)
-class ProvenanceEdgeRecord:
-    event_id: str
-    event_type: str
-    ts: str | None
-
-
-@dataclass(slots=True)
 class RuntimeEdge:
     edge_id: int
     src: str
     dst: str
+    event_id: str
+    event_type: str
+    ts: str | None
     edge_type: EdgeType = EdgeType.DATA_FLOW
     relation: str = "flow"
 
@@ -133,7 +129,6 @@ class ProvenanceGraph:
         self.adj_version_transition: dict[str, set[str]] = defaultdict(set)
         self.rev_adj_version_transition: dict[str, set[str]] = defaultdict(set)
         self.runtime_edges: list[RuntimeEdge] = []
-        self._provenance_edge_records: list[ProvenanceEdgeRecord] = []
         self._edges_view = ProvenanceEdgeView(self)
         self.version_nodes: dict[str, VersionedNode] = {}
         self.entity_versions: dict[str, list[str]] = defaultdict(list)
@@ -169,6 +164,11 @@ class ProvenanceGraph:
         self._provenance_edge_append_time_seconds = 0.0
         self._edge_hook_time_seconds = 0.0
         self._native_record_graph_event_time_seconds = 0.0
+        self._detailed_graph_timers = os.getenv("HOLMES_GRAPH_DETAILED_TIMERS", "0").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
         self._event_ts_parse_time_seconds = 0.0
         self._entity_last_seen_update_time_seconds = 0.0
         self._memory_semantic_rewrite_time_seconds = 0.0
@@ -263,15 +263,14 @@ class ProvenanceGraph:
 
     def _materialize_edge(self, index: int) -> Edge:
         runtime_edge = self.runtime_edges[index]
-        record = self._provenance_edge_records[index]
         src_meta = self.version_nodes.get(runtime_edge.src)
         dst_meta = self.version_nodes.get(runtime_edge.dst)
         return Edge(
             src=runtime_edge.src,
             dst=runtime_edge.dst,
-            event_id=record.event_id,
-            event_type=record.event_type,
-            ts=record.ts,
+            event_id=runtime_edge.event_id,
+            event_type=runtime_edge.event_type,
+            ts=runtime_edge.ts,
             edge_type=runtime_edge.edge_type,
             relation=runtime_edge.relation,
             src_entity=src_meta.entity_id if src_meta is not None else None,
@@ -478,16 +477,21 @@ class ProvenanceGraph:
         propagate_ancestor_delta: bool = True,
     ) -> None:
         version_nodes = self.version_nodes
-        node_meta_started = time.perf_counter()
-        try:
+        if self._detailed_graph_timers:
+            node_meta_started = time.perf_counter()
+            try:
+                src_meta = version_nodes[src_node]
+                dst_meta = version_nodes[dst_node]
+            finally:
+                self._node_meta_time_seconds += time.perf_counter() - node_meta_started
+        else:
             src_meta = version_nodes[src_node]
             dst_meta = version_nodes[dst_node]
-        finally:
-            self._node_meta_time_seconds += time.perf_counter() - node_meta_started
         if src_meta.created_at >= dst_meta.created_at:
             raise ValueError("Versioned DAG invariant violated: non-forward edge creation attempted")
 
-        typed_adjacency_started = time.perf_counter()
+        if self._detailed_graph_timers:
+            typed_adjacency_started = time.perf_counter()
         if edge_type == EdgeType.DATA_FLOW:
             adj_data_flow = self.adj_data_flow
             rev_adj_data_flow = self.rev_adj_data_flow
@@ -500,81 +504,82 @@ class ProvenanceGraph:
             rev_adj_version_transition[dst_node].add(src_node)
         else:
             raise ValueError(f"Unsupported edge_type: {edge_type}")
-        self._typed_adjacency_add_time_seconds += time.perf_counter() - typed_adjacency_started
+        if self._detailed_graph_timers:
+            self._typed_adjacency_add_time_seconds += time.perf_counter() - typed_adjacency_started
 
         self._union_adj_dirty = True
         edge_id = self._edge_id_counter
         self._edge_id_counter += 1
-        runtime_edge_started = time.perf_counter()
+        if self._detailed_graph_timers:
+            runtime_edge_started = time.perf_counter()
         self.runtime_edges.append(
             RuntimeEdge(
                 edge_id=edge_id,
                 src=src_node,
                 dst=dst_node,
+                event_id=event.event_id,
+                event_type=event.event_type,
+                ts=event.ts,
                 edge_type=edge_type,
                 relation=relation,
             )
         )
-        self._runtime_edge_append_time_seconds += time.perf_counter() - runtime_edge_started
-        provenance_edge_started = time.perf_counter()
-        self._provenance_edge_records.append(
-            ProvenanceEdgeRecord(
-                event_id=event.event_id,
-                event_type=event.event_type,
-                ts=event.ts,
-            )
-        )
-        self._provenance_edge_append_time_seconds += time.perf_counter() - provenance_edge_started
+        if self._detailed_graph_timers:
+            self._runtime_edge_append_time_seconds += time.perf_counter() - runtime_edge_started
         if self.ancestor_index_mode == "incremental" and propagate_ancestor_delta:
-            ancestor_delta_started = time.perf_counter()
+            if self._detailed_graph_timers:
+                ancestor_delta_started = time.perf_counter()
             self._propagate_ancestor_distance_delta(src_node, dst_node, edge_type)
-            self._ancestor_delta_propagation_time_seconds += time.perf_counter() - ancestor_delta_started
+            if self._detailed_graph_timers:
+                self._ancestor_delta_propagation_time_seconds += time.perf_counter() - ancestor_delta_started
         elif self.ancestor_index_mode != "incremental":
             self._ancestor_index_dirty = True
         if self._edge_hooks:
             emitted = self._materialize_edge(-1)
-            edge_hook_started = time.perf_counter()
+            if self._detailed_graph_timers:
+                edge_hook_started = time.perf_counter()
             for hook in self._edge_hooks:
                 hook(emitted)
-            self._edge_hook_time_seconds += time.perf_counter() - edge_hook_started
+            if self._detailed_graph_timers:
+                self._edge_hook_time_seconds += time.perf_counter() - edge_hook_started
 
     def _link_prev_version_edge(self, prev_node: str, new_node: str, event: Event) -> None:
-        typed_adjacency_started = time.perf_counter()
+        if self._detailed_graph_timers:
+            typed_adjacency_started = time.perf_counter()
         self.adj_version_transition[prev_node].add(new_node)
         self.rev_adj_version_transition[new_node].add(prev_node)
-        self._typed_adjacency_add_time_seconds += time.perf_counter() - typed_adjacency_started
+        if self._detailed_graph_timers:
+            self._typed_adjacency_add_time_seconds += time.perf_counter() - typed_adjacency_started
 
         self._union_adj_dirty = True
         edge_id = self._edge_id_counter
         self._edge_id_counter += 1
-        runtime_edge_started = time.perf_counter()
+        if self._detailed_graph_timers:
+            runtime_edge_started = time.perf_counter()
         self.runtime_edges.append(
             RuntimeEdge(
                 edge_id=edge_id,
                 src=prev_node,
                 dst=new_node,
+                event_id=event.event_id,
+                event_type=event.event_type,
+                ts=event.ts,
                 edge_type=EdgeType.VERSION_TRANSITION,
                 relation="prev_version",
             )
         )
-        self._runtime_edge_append_time_seconds += time.perf_counter() - runtime_edge_started
-        provenance_edge_started = time.perf_counter()
-        self._provenance_edge_records.append(
-            ProvenanceEdgeRecord(
-                event_id=event.event_id,
-                event_type=event.event_type,
-                ts=event.ts,
-            )
-        )
-        self._provenance_edge_append_time_seconds += time.perf_counter() - provenance_edge_started
+        if self._detailed_graph_timers:
+            self._runtime_edge_append_time_seconds += time.perf_counter() - runtime_edge_started
         if self.ancestor_index_mode != "incremental":
             self._ancestor_index_dirty = True
         if self._edge_hooks:
             emitted = self._materialize_edge(-1)
-            edge_hook_started = time.perf_counter()
+            if self._detailed_graph_timers:
+                edge_hook_started = time.perf_counter()
             for hook in self._edge_hooks:
                 hook(emitted)
-            self._edge_hook_time_seconds += time.perf_counter() - edge_hook_started
+            if self._detailed_graph_timers:
+                self._edge_hook_time_seconds += time.perf_counter() - edge_hook_started
 
     def _inherit_zero_cost_ancestor_state(self, src_node: str, dst_node: str) -> None:
         if self._use_on_demand_ancestor:
@@ -710,14 +715,18 @@ class ProvenanceGraph:
         prev_node: str | None = None,
     ) -> str:
         prev = prev_node if prev_node is not None else self._ensure_entity(entity_id)
-        new_version_started = time.perf_counter()
+        if self._detailed_graph_timers:
+            new_version_started = time.perf_counter()
         new_node = self._new_version_node(entity_id, observed_dt=event_dt)
-        self._bump_entity_new_version_time_seconds += time.perf_counter() - new_version_started
+        if self._detailed_graph_timers:
+            self._bump_entity_new_version_time_seconds += time.perf_counter() - new_version_started
         self._inherit_zero_cost_ancestor_state(prev, new_node)
         self.current_version[entity_id] = new_node
-        prev_version_link_started = time.perf_counter()
+        if self._detailed_graph_timers:
+            prev_version_link_started = time.perf_counter()
         self._link_prev_version_edge(prev, new_node, event)
-        self._bump_entity_prev_version_link_time_seconds += time.perf_counter() - prev_version_link_started
+        if self._detailed_graph_timers:
+            self._bump_entity_prev_version_link_time_seconds += time.perf_counter() - prev_version_link_started
         return new_node
 
     def _all_versions(self, entity_id: str) -> list[str]:
@@ -1117,14 +1126,11 @@ class ProvenanceGraph:
         old_edge_count = len(self.runtime_edges)
         old_semantic_count = len(self.semantic_relations)
         kept_runtime_edges: list[RuntimeEdge] = []
-        kept_provenance_records: list[ProvenanceEdgeRecord] = []
-        for edge, record in zip(self.runtime_edges, self._provenance_edge_records, strict=False):
+        for edge in self.runtime_edges:
             if edge.src in removable_version_nodes or edge.dst in removable_version_nodes:
                 continue
             kept_runtime_edges.append(edge)
-            kept_provenance_records.append(record)
         self.runtime_edges = kept_runtime_edges
-        self._provenance_edge_records = kept_provenance_records
         for node_id in removable_version_nodes:
             self.version_nodes.pop(node_id, None)
             self._ancestors_by_node.pop(node_id, None)

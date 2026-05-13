@@ -821,6 +821,7 @@ class StreamingEngine:
             "rolling_events_per_second_60s": self._rolling_events_per_second(60.0),
             "rolling_events_per_second_300s": self._rolling_events_per_second(300.0),
             "graph_add_time_seconds": float(self._graph_add_time_seconds),
+            "graph_detailed_timers_enabled": bool(self.graph._detailed_graph_timers),  # noqa: SLF001
             "graph_add_avg_ms_per_event": (float(self._graph_add_time_seconds) * 1000.0 / float(self.stats.events))
             if self.stats.events
             else 0.0,
