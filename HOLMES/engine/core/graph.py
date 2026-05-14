@@ -636,6 +636,54 @@ class ProvenanceGraph:
             if self._detailed_graph_timers:
                 self._edge_hook_time_seconds += time.perf_counter() - edge_hook_started
 
+    def _mirror_native_graph_edge_fast(
+        self,
+        src_node: str,
+        dst_node: str,
+        event: Event,
+        edge_type: EdgeType,
+        relation: str,
+    ) -> None:
+        if edge_type == EdgeType.VERSION_TRANSITION:
+            self.adj_version_transition[src_node].add(dst_node)
+            self.rev_adj_version_transition[dst_node].add(src_node)
+        else:
+            self.adj_data_flow[src_node].add(dst_node)
+            self.rev_adj_data_flow[dst_node].add(src_node)
+        self._union_adj_dirty = True
+
+        runtime_edge: RuntimeEdge | None = None
+        if self._store_runtime_edges or self._edge_hooks:
+            edge_id = self._edge_id_counter
+            self._edge_id_counter += 1
+            runtime_edge = RuntimeEdge(
+                edge_id=edge_id,
+                src=src_node,
+                dst=dst_node,
+                event_id=event.event_id,
+                event_type=event.event_type,
+                ts=event.ts,
+                edge_type=edge_type,
+                relation=relation,
+            )
+            self._append_runtime_edge(runtime_edge)
+        else:
+            self._runtime_edge_count += 1
+
+        if edge_type == EdgeType.DATA_FLOW:
+            if self.ancestor_index_mode == "incremental":
+                self._propagate_ancestor_distance_delta(src_node, dst_node, edge_type)
+            else:
+                self._ancestor_index_dirty = True
+        elif self.ancestor_index_mode != "incremental":
+            self._ancestor_index_dirty = True
+
+        if self._edge_hooks:
+            assert runtime_edge is not None
+            emitted = self._materialize_runtime_edge(runtime_edge)
+            for hook in self._edge_hooks:
+                hook(emitted)
+
     def _inherit_zero_cost_ancestor_state(self, src_node: str, dst_node: str) -> None:
         if self._use_on_demand_ancestor:
             return
@@ -1237,7 +1285,9 @@ class ProvenanceGraph:
                 edge_type_raw = str(item[2])
                 relation = str(item[3])
                 edge_type = EdgeType.VERSION_TRANSITION if edge_type_raw == "version_transition" else EdgeType.DATA_FLOW
-                self._link_version_edge(src_node, dst_node, event, edge_type=edge_type, relation=relation)
+                if edge_type == EdgeType.VERSION_TRANSITION:
+                    self._inherit_zero_cost_ancestor_state(src_node, dst_node)
+                self._mirror_native_graph_edge_fast(src_node, dst_node, event, edge_type, relation)
                 edges_linked_this_event += 1
         self._edges_linked_total += edges_linked_this_event
         self._max_edges_linked_in_event = max(self._max_edges_linked_in_event, edges_linked_this_event)

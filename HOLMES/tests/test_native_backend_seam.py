@@ -341,6 +341,8 @@ def test_provenance_graph_native_write_primary_matches_python_graph(monkeypatch)
     assert native_graph.current_version == python_graph.current_version
     assert native_graph.edge_count == python_graph.edge_count
     assert len(native_graph.version_nodes) == len(python_graph.version_nodes)
+    assert native_graph.has_path("proc:p1", "proc:p2") == python_graph.has_path("proc:p1", "proc:p2")
+    assert native_graph.path_factor("proc:p1", "proc:p2") == python_graph.path_factor("proc:p1", "proc:p2")
 
 
 def test_provenance_graph_stops_forwarding_after_backend_swap_to_noop():
