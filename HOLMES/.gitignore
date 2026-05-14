@@ -12,3 +12,4 @@ out_alpha0/
 out_alpha1/
 out_alpha2/
 engine/core/_acmin_native*.so
+native-rust/target/

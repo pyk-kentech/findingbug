@@ -18,6 +18,7 @@ class NativeEngineBackend(Protocol):
 
     available: bool
     name: str
+    graph_write_primary_available: bool
 
     def process_events(self, events: list[Event]) -> bool:
         ...
@@ -32,6 +33,9 @@ class NativeEngineBackend(Protocol):
         ...
 
     def record_graph_payloads(self, payloads: list[dict]) -> None:
+        ...
+
+    def apply_graph_payloads(self, payloads: list[dict]) -> list[dict | None]:
         ...
 
     def flush(self) -> None:
@@ -106,6 +110,7 @@ class NativeEngineBackend(Protocol):
 class NoopNativeBackend:
     available = False
     name = "python"
+    graph_write_primary_available = False
     graph_record_payload_encode_time_seconds = 0.0
     graph_record_ffi_call_time_seconds = 0.0
     graph_record_event_count = 0
@@ -125,6 +130,9 @@ class NoopNativeBackend:
 
     def record_graph_payloads(self, payloads: list[dict]) -> None:
         return None
+
+    def apply_graph_payloads(self, payloads: list[dict]) -> list[dict | None]:
+        return [None for _payload in payloads]
 
     def flush(self) -> None:
         return None
@@ -208,10 +216,41 @@ class RustNativeBackend:
     def __init__(self, module) -> None:
         self._module = module
         self._engine = module.NativeBatchEngine()
+        self.graph_write_primary_available = self._probe_graph_write_primary_available()
         self.graph_record_payload_encode_time_seconds = 0.0
         self.graph_record_ffi_call_time_seconds = 0.0
         self.graph_record_event_count = 0
         self.graph_record_ffi_call_count = 0
+
+    def _probe_graph_write_primary_available(self) -> bool:
+        if not hasattr(self._engine, "apply_graph_payloads"):
+            return False
+        probe = {
+            "event_id": "__probe__",
+            "ts": None,
+            "event_type": "proc_to_file",
+            "subject": "proc:__probe__",
+            "object": "file:__probe__",
+            "bytes_transferred": None,
+            "event_type_lower": "proc_to_file",
+            "subject_state_change": False,
+            "object_state_change": False,
+            "is_memory_object": False,
+            "semantic_relations": [],
+        }
+        try:
+            result = list(self._engine.apply_graph_payloads([probe]))
+        except Exception:
+            return False
+        finally:
+            try:
+                self._engine.reset_graph()
+            except Exception:
+                pass
+        if not result or not isinstance(result[0], dict):
+            return False
+        first = result[0]
+        return isinstance(first.get("created_edges"), list) and isinstance(first.get("created_version_nodes"), list)
 
     @staticmethod
     def _event_to_payload(event: Event) -> dict:
@@ -263,6 +302,22 @@ class RustNativeBackend:
                     self._engine.record_graph_event(payload)
         self.graph_record_ffi_call_time_seconds += time.perf_counter() - ffi_started
         self.graph_record_event_count += len(payloads)
+
+    def apply_graph_payloads(self, payloads: list[dict]) -> list[dict | None]:
+        if not payloads:
+            return []
+        payload_started = time.perf_counter()
+        self.graph_record_payload_encode_time_seconds += time.perf_counter() - payload_started
+        ffi_started = time.perf_counter()
+        self.graph_record_ffi_call_count += 1
+        try:
+            results = self._engine.apply_graph_payloads(payloads)
+        except AttributeError:
+            self.record_graph_payloads(payloads)
+            return [None for _payload in payloads]
+        self.graph_record_ffi_call_time_seconds += time.perf_counter() - ffi_started
+        self.graph_record_event_count += len(payloads)
+        return list(results)
 
     def flush(self) -> None:
         self._engine.flush()

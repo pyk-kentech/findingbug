@@ -38,6 +38,9 @@ class _FakeNativeBatchEngine:
 
     def reset_graph(self):
         self.reset_graph_calls += 1
+        self.recorded_graph_events.clear()
+        self.current_versions.clear()
+        self.version_counters.clear()
 
     def record_graph_event(self, payload):
         self.recorded_graph_events.append(payload)
@@ -63,6 +66,76 @@ class _FakeNativeBatchEngine:
             changed.add(object_)
         for entity_id in sorted(changed):
             self._bump_entity(entity_id)
+
+    def apply_graph_payloads(self, payloads):
+        results = []
+        for payload in payloads:
+            subject = payload.get("subject")
+            object_ = payload.get("object")
+            if not subject or not object_:
+                results.append(None)
+                continue
+            event_type_lower = (payload.get("event_type_lower") or "").lower()
+            if event_type_lower in {"write", "fork", "connect", "send"}:
+                src_entity, dst_entity = subject, object_
+            elif event_type_lower in {"read", "exec", "recv"}:
+                src_entity, dst_entity = object_, subject
+            else:
+                src_entity, dst_entity = subject, object_
+
+            created_nodes = []
+            created_edges = []
+
+            def ensure(entity_id):
+                if entity_id not in self.current_versions:
+                    next_version = self.version_counters.get(entity_id, 0) + 1
+                    self.version_counters[entity_id] = next_version
+                    node_id = f"{entity_id}#v{next_version}"
+                    self.current_versions[entity_id] = node_id
+                    created_nodes.append((node_id, entity_id, next_version, False))
+                return self.current_versions[entity_id]
+
+            def bump(entity_id):
+                prev = ensure(entity_id)
+                next_version = self.version_counters.get(entity_id, 0) + 1
+                self.version_counters[entity_id] = next_version
+                node_id = f"{entity_id}#v{next_version}"
+                self.current_versions[entity_id] = node_id
+                created_nodes.append((node_id, entity_id, next_version, True))
+                created_edges.append((prev, node_id, "version_transition", "prev_version"))
+                return node_id
+
+            ensure(src_entity)
+            ensure(dst_entity)
+            pre_src = self.current_versions[src_entity]
+            changed = set()
+            if event_type_lower in {"write", "modify", "send", "proc_to_file", "proc_to_registry", "proc_to_ip", "file_to_ip"}:
+                changed.add(object_)
+            if event_type_lower in {"read", "recv", "file_to_proc"}:
+                changed.add(subject)
+            if event_type_lower in {"exec", "execute", "setuid", "setgid", "privilege_change", "privilege_escalation"} and subject.startswith("proc:"):
+                changed.add(subject)
+            if payload.get("subject_state_change"):
+                changed.add(subject)
+            if payload.get("object_state_change"):
+                changed.add(object_)
+            if object_ not in changed:
+                changed.add(object_)
+            post_by_entity = {entity_id: bump(entity_id) for entity_id in sorted(changed)}
+            flow_dst = post_by_entity.get(dst_entity, self.current_versions[dst_entity])
+            created_edges.append((pre_src, flow_dst, "data_flow", "flow"))
+            self.recorded_graph_events.append(payload)
+            results.append(
+                {
+                    "flow_src_version": pre_src,
+                    "flow_dst_version": flow_dst,
+                    "subject_node_id": self.current_versions[subject],
+                    "object_node_id": self.current_versions[object_],
+                    "created_version_nodes": created_nodes,
+                    "created_edges": created_edges,
+                }
+            )
+        return results
 
     def flush(self):
         self.flushed += 1
@@ -193,7 +266,7 @@ def test_rust_native_backend_forwards_graph_seam():
     backend.reset_graph()
     backend.record_graph_event(event)
 
-    assert backend._engine.reset_graph_calls == 1  # noqa: SLF001
+    assert backend._engine.reset_graph_calls == 2  # noqa: SLF001
     assert len(backend._engine.recorded_graph_events) == 1  # noqa: SLF001
     payload = backend._engine.recorded_graph_events[0]  # noqa: SLF001
     assert payload["event_id"] == "e1"
@@ -224,11 +297,50 @@ def test_provenance_graph_forwards_events_to_native_backend_seam():
         )
     )
 
-    assert backend._engine.reset_graph_calls == 1  # noqa: SLF001
+    assert backend._engine.reset_graph_calls == 2  # noqa: SLF001
     assert len(backend._engine.recorded_graph_events) == 0  # noqa: SLF001
     graph.flush_pending_native_graph_shadow()
     assert len(backend._engine.recorded_graph_events) == 1  # noqa: SLF001
     assert backend.graph_current_version_node("file:f1") == graph.current_version["file:f1"]
+
+
+def test_rust_native_backend_apply_graph_payloads_returns_node_info():
+    backend = RustNativeBackend(_FakeRustModule())
+    event = Event(
+        event_id="e1",
+        ts="2025-01-01T00:00:00Z",
+        event_type="proc_to_file",
+        subject="proc:p1",
+        object="file:f1",
+        raw={},
+    )
+
+    result = backend.apply_graph_payloads([backend._event_to_payload(event)])[0]  # noqa: SLF001
+
+    assert result["flow_src_version"] == "proc:p1#v1"
+    assert result["flow_dst_version"] == "file:f1#v2"
+    assert result["subject_node_id"] == "proc:p1#v1"
+    assert result["object_node_id"] == "file:f1#v2"
+    assert ("file:f1#v1", "file:f1#v2", "version_transition", "prev_version") in result["created_edges"]
+
+
+def test_provenance_graph_native_write_primary_matches_python_graph(monkeypatch):
+    monkeypatch.setenv("HOLMES_NATIVE_GRAPH_WRITE_PRIMARY", "1")
+    native_backend = RustNativeBackend(_FakeRustModule())
+    native_graph = ProvenanceGraph(native_backend=native_backend)
+    python_graph = ProvenanceGraph()
+    events = [
+        Event(event_id="e1", ts="2025-01-01T00:00:00Z", event_type="proc_to_file", subject="proc:p1", object="file:f1", raw={}),
+        Event(event_id="e2", ts="2025-01-01T00:00:01Z", event_type="file_to_proc", subject="proc:p2", object="file:f1", raw={}),
+    ]
+
+    native_infos = [native_graph.add_event(event) for event in events]
+    python_infos = [python_graph.add_event(event) for event in events]
+
+    assert native_infos == python_infos
+    assert native_graph.current_version == python_graph.current_version
+    assert native_graph.edge_count == python_graph.edge_count
+    assert len(native_graph.version_nodes) == len(python_graph.version_nodes)
 
 
 def test_provenance_graph_stops_forwarding_after_backend_swap_to_noop():
@@ -247,7 +359,7 @@ def test_provenance_graph_stops_forwarding_after_backend_swap_to_noop():
         )
     )
 
-    assert backend._engine.reset_graph_calls == 1  # noqa: SLF001
+    assert backend._engine.reset_graph_calls == 2  # noqa: SLF001
     assert len(backend._engine.recorded_graph_events) == 0  # noqa: SLF001
 
 

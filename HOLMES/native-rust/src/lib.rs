@@ -30,6 +30,16 @@ struct NativeEdge {
     event_type: String,
 }
 
+#[derive(Clone, Debug, Default)]
+struct NativeGraphApplyResult {
+    flow_src_version: Option<String>,
+    flow_dst_version: Option<String>,
+    subject_node_id: Option<String>,
+    object_node_id: Option<String>,
+    created_version_nodes: Vec<(String, String, u32, bool)>,
+    created_edges: Vec<(String, String, String, String)>,
+}
+
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 struct NativeVersionNode {
@@ -210,11 +220,35 @@ impl NativeGraphState {
         node_id
     }
 
+    fn new_version_node_with_result(
+        &mut self,
+        entity_id: &str,
+        observed_ts_micros: Option<i64>,
+        result: &mut NativeGraphApplyResult,
+    ) -> String {
+        let node_id = self.new_version_node(entity_id, observed_ts_micros);
+        let version = self.version_counter_by_entity.get(entity_id).copied().unwrap_or(0);
+        result
+            .created_version_nodes
+            .push((node_id.clone(), entity_id.to_string(), version, observed_ts_micros.is_some()));
+        node_id
+    }
+
     fn ensure_entity(&mut self, entity_id: &str) -> String {
         if let Some(node_id) = self.current_version_by_entity.get(entity_id) {
             return node_id.clone();
         }
         let node_id = self.new_version_node(entity_id, None);
+        self.current_version_by_entity
+            .insert(entity_id.to_string(), node_id.clone());
+        node_id
+    }
+
+    fn ensure_entity_with_result(&mut self, entity_id: &str, result: &mut NativeGraphApplyResult) -> String {
+        if let Some(node_id) = self.current_version_by_entity.get(entity_id) {
+            return node_id.clone();
+        }
+        let node_id = self.new_version_node_with_result(entity_id, None, result);
         self.current_version_by_entity
             .insert(entity_id.to_string(), node_id.clone());
         node_id
@@ -233,12 +267,51 @@ impl NativeGraphState {
         });
     }
 
+    fn link_edge_with_result(
+        &mut self,
+        src_node_id: &str,
+        dst_node_id: &str,
+        event_type: &str,
+        edge_type: &str,
+        relation: &str,
+        result: &mut NativeGraphApplyResult,
+    ) {
+        self.link_edge(src_node_id, dst_node_id, event_type);
+        result.created_edges.push((
+            src_node_id.to_string(),
+            dst_node_id.to_string(),
+            edge_type.to_string(),
+            relation.to_string(),
+        ));
+    }
+
     fn bump_entity(&mut self, entity_id: &str, observed_ts_micros: Option<i64>) -> String {
         let prev = self.ensure_entity(entity_id);
         let new_node = self.new_version_node(entity_id, observed_ts_micros);
         self.current_version_by_entity
             .insert(entity_id.to_string(), new_node.clone());
         self.link_edge(&prev, &new_node, "version_transition");
+        new_node
+    }
+
+    fn bump_entity_with_result(
+        &mut self,
+        entity_id: &str,
+        observed_ts_micros: Option<i64>,
+        result: &mut NativeGraphApplyResult,
+    ) -> String {
+        let prev = self.ensure_entity_with_result(entity_id, result);
+        let new_node = self.new_version_node_with_result(entity_id, observed_ts_micros, result);
+        self.current_version_by_entity
+            .insert(entity_id.to_string(), new_node.clone());
+        self.link_edge_with_result(
+            &prev,
+            &new_node,
+            "version_transition",
+            "version_transition",
+            "prev_version",
+            result,
+        );
         new_node
     }
 
@@ -283,6 +356,60 @@ impl NativeGraphState {
                     .unwrap_or_else(|| self.ensure_entity(dst_entity))
             });
         self.link_edge(&pre_src, &flow_dst, &event.event_type);
+    }
+
+    fn apply_event(&mut self, event: &NativeEventPayload) -> Option<NativeGraphApplyResult> {
+        if event.subject.is_none() || event.object.is_none() {
+            return None;
+        }
+        let (Some(src_entity), Some(dst_entity)) = self.flow_direction(event) else {
+            return None;
+        };
+        let mut result = NativeGraphApplyResult::default();
+
+        self.ensure_entity_with_result(src_entity, &mut result);
+        self.ensure_entity_with_result(dst_entity, &mut result);
+
+        let pre_src = self
+            .current_version_by_entity
+            .get(src_entity)
+            .cloned()
+            .unwrap_or_else(|| self.ensure_entity_with_result(src_entity, &mut result));
+        let observed_ts_micros = Self::parse_ts_micros(event.ts.as_deref());
+
+        let mut changed_entities = self.entities_requiring_new_version(event);
+        if !changed_entities.iter().any(|entity_id| entity_id == dst_entity) {
+            changed_entities.push(dst_entity.to_string());
+            changed_entities.sort();
+            changed_entities.dedup();
+        }
+
+        let mut post_by_entity: HashMap<String, String> = HashMap::new();
+        for entity_id in changed_entities {
+            let new_node = self.bump_entity_with_result(&entity_id, observed_ts_micros, &mut result);
+            post_by_entity.insert(entity_id, new_node);
+        }
+
+        let flow_dst = post_by_entity
+            .get(dst_entity)
+            .cloned()
+            .unwrap_or_else(|| {
+                self.current_version_by_entity
+                    .get(dst_entity)
+                    .cloned()
+                    .unwrap_or_else(|| self.ensure_entity_with_result(dst_entity, &mut result))
+            });
+        self.link_edge_with_result(&pre_src, &flow_dst, &event.event_type, "data_flow", "flow", &mut result);
+
+        result.flow_src_version = Some(pre_src);
+        result.flow_dst_version = Some(flow_dst);
+        if let Some(subject) = event.subject.as_deref() {
+            result.subject_node_id = self.current_version_by_entity.get(subject).cloned();
+        }
+        if let Some(object) = event.object.as_deref() {
+            result.object_node_id = self.current_version_by_entity.get(object).cloned();
+        }
+        Some(result)
     }
 
     fn node_count(&self) -> usize {
@@ -629,6 +756,17 @@ fn payload_to_native_event(payload: &Bound<'_, PyDict>) -> NativeEventPayload {
             .and_then(|v| v.and_then(|x| x.extract::<bool>().ok()))
             .unwrap_or(false),
     }
+}
+
+fn graph_apply_result_to_py(py: Python<'_>, result: NativeGraphApplyResult) -> PyResult<PyObject> {
+    let out = PyDict::new_bound(py);
+    out.set_item("flow_src_version", result.flow_src_version)?;
+    out.set_item("flow_dst_version", result.flow_dst_version)?;
+    out.set_item("subject_node_id", result.subject_node_id)?;
+    out.set_item("object_node_id", result.object_node_id)?;
+    out.set_item("created_version_nodes", result.created_version_nodes)?;
+    out.set_item("created_edges", result.created_edges)?;
+    Ok(out.into())
 }
 
 #[derive(Default)]
@@ -1068,6 +1206,24 @@ impl NativeBatchEngine {
             self.graph.add_event(&event);
         }
         Ok(())
+    }
+
+    fn apply_graph_payloads(&mut self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<Vec<PyObject>> {
+        let py_list = batch
+            .downcast::<PyList>()
+            .map_err(|_| PyRuntimeError::new_err("apply_graph_payloads expects a list of event payload dicts"))?;
+        let mut out: Vec<PyObject> = Vec::with_capacity(py_list.len());
+        for item in py_list.iter() {
+            let py_dict = item
+                .downcast::<PyDict>()
+                .map_err(|_| PyRuntimeError::new_err("event payload must be a dict"))?;
+            let event = payload_to_native_event(py_dict);
+            match self.graph.apply_event(&event) {
+                Some(result) => out.push(graph_apply_result_to_py(py, result)?),
+                None => out.push(py.None()),
+            }
+        }
+        Ok(out)
     }
 
     fn flush(&mut self) {

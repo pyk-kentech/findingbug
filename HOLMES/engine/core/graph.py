@@ -233,6 +233,11 @@ class ProvenanceGraph:
         self._ancestor_budget_check_events = 0
         self._native_backend = native_backend if native_backend is not None else NoopNativeBackend()
         self._native_graph_shadow_enabled = bool(getattr(self._native_backend, "available", False))
+        self._native_graph_write_primary_enabled = self._native_graph_shadow_enabled and bool(
+            getattr(self._native_backend, "graph_write_primary_available", False)
+        ) and (
+            os.getenv("HOLMES_NATIVE_GRAPH_WRITE_PRIMARY", "0").strip().lower() in {"1", "true", "yes", "on"}
+        )
         self._pending_native_graph_payloads: list[dict] = []
         native_shadow_check_raw = os.getenv("HOLMES_NATIVE_SHADOW_CHECK", "0").strip().lower()
         self._native_graph_shadow_check_enabled = self._native_graph_shadow_enabled and (
@@ -248,6 +253,11 @@ class ProvenanceGraph:
     def set_native_backend(self, native_backend: NativeEngineBackend | None) -> None:
         self._native_backend = native_backend if native_backend is not None else NoopNativeBackend()
         self._native_graph_shadow_enabled = bool(getattr(self._native_backend, "available", False))
+        self._native_graph_write_primary_enabled = self._native_graph_shadow_enabled and bool(
+            getattr(self._native_backend, "graph_write_primary_available", False)
+        ) and (
+            os.getenv("HOLMES_NATIVE_GRAPH_WRITE_PRIMARY", "0").strip().lower() in {"1", "true", "yes", "on"}
+        )
         self._pending_native_graph_payloads = []
         native_shadow_check_raw = os.getenv("HOLMES_NATIVE_SHADOW_CHECK", "0").strip().lower()
         self._native_graph_shadow_check_enabled = self._native_graph_shadow_enabled and (
@@ -888,6 +898,8 @@ class ProvenanceGraph:
         """
         if not event.subject or not event.object:
             return None
+        if self._native_graph_write_primary_enabled and not event.is_memory_object:
+            return self._add_event_native_write_primary(event)
         if self._native_graph_shadow_enabled:
             self._pending_native_graph_payloads.append(self._native_graph_payload_for_event(event))
         if not self._detailed_graph_timers:
@@ -1152,6 +1164,98 @@ class ProvenanceGraph:
             "flow_dst_version": flow_dst,
             "subject_node_id": current_version[event.subject],
             "object_node_id": current_version[event.object],
+        }
+
+    def _add_event_native_write_primary(self, event: Event) -> dict[str, str] | None:
+        payload = self._native_graph_payload_for_event(event)
+        results = self._native_backend.apply_graph_payloads([payload])
+        result = results[0] if results else None
+        if not isinstance(result, dict):
+            return None
+        return self._apply_native_graph_result(event, result)
+
+    def _apply_native_graph_result(self, event: Event, result: dict) -> dict[str, str] | None:
+        flow_src = result.get("flow_src_version")
+        flow_dst = result.get("flow_dst_version")
+        subject_node = result.get("subject_node_id")
+        object_node = result.get("object_node_id")
+        if not all(isinstance(value, str) and value for value in (flow_src, flow_dst, subject_node, object_node)):
+            return None
+
+        event_dt = event.parsed_ts if event.parsed_ts is not None else self._parse_ts(event.ts)
+        semantic_relations = self._semantic_relations_for_event(event)
+        created_nodes = result.get("created_version_nodes")
+        if isinstance(created_nodes, list):
+            for item in created_nodes:
+                if not isinstance(item, (list, tuple)) or len(item) < 3:
+                    continue
+                node_id = str(item[0])
+                entity_id = str(item[1])
+                try:
+                    version = int(item[2])
+                except (TypeError, ValueError):
+                    continue
+                observed = bool(item[3]) if len(item) >= 4 else False
+                if node_id not in self.version_nodes:
+                    self.version_nodes[node_id] = VersionedNode(
+                        entity_id=entity_id,
+                        version=version,
+                        created_at=self._next_tick(),
+                    )
+                    self.entity_versions[entity_id].append(node_id)
+                    self.nodes.add(entity_id)
+                    if not self._use_on_demand_ancestor:
+                        self._ancestors_by_node[node_id] = {node_id}
+                        self._min_dist_from_ancestor[node_id] = {node_id: 0}
+                if self._version_counter[entity_id] < version:
+                    self._version_counter[entity_id] = version
+                if observed and event_dt is not None:
+                    self._version_last_seen_ts[node_id] = event_dt
+                    prev_entity_ts = self._entity_last_seen_ts.get(entity_id)
+                    if prev_entity_ts is None or event_dt > prev_entity_ts:
+                        self._entity_last_seen_ts[entity_id] = event_dt
+
+        src_entity, dst_entity = self._flow_direction(event)
+        if event_dt is not None:
+            self._entity_last_seen_ts[src_entity] = event_dt
+            self._entity_last_seen_ts[dst_entity] = event_dt
+        if event.subject:
+            self.current_version[event.subject] = subject_node
+        if event.object:
+            self.current_version[event.object] = object_node
+        if dst_entity:
+            self.current_version[dst_entity] = str(flow_dst)
+
+        edges_linked_this_event = 0
+        created_edges = result.get("created_edges")
+        if isinstance(created_edges, list):
+            for item in created_edges:
+                if not isinstance(item, (list, tuple)) or len(item) < 4:
+                    continue
+                src_node = str(item[0])
+                dst_node = str(item[1])
+                edge_type_raw = str(item[2])
+                relation = str(item[3])
+                edge_type = EdgeType.VERSION_TRANSITION if edge_type_raw == "version_transition" else EdgeType.DATA_FLOW
+                self._link_version_edge(src_node, dst_node, event, edge_type=edge_type, relation=relation)
+                edges_linked_this_event += 1
+        self._edges_linked_total += edges_linked_this_event
+        self._max_edges_linked_in_event = max(self._max_edges_linked_in_event, edges_linked_this_event)
+        if self._path_factor_cache:
+            self._path_factor_cache.clear()
+
+        if event.event_type_lower in {"proc_to_proc", "fork"} and self._is_process_node(event.subject) and self._is_process_node(event.object):
+            self.process_parents[event.object].add(event.subject)
+            self._process_ancestor_cache.clear()
+        if semantic_relations:
+            for relation, semantic_src, semantic_dst in semantic_relations:
+                self._register_semantic_edge(relation, semantic_src, semantic_dst)
+        self.maybe_switch_to_on_demand_ancestor_mode()
+        return {
+            "flow_src_version": str(flow_src),
+            "flow_dst_version": str(flow_dst),
+            "subject_node_id": str(subject_node),
+            "object_node_id": str(object_node),
         }
 
     def nodes_on_shortest_version_path(self, src: str, dst: str) -> set[str]:
