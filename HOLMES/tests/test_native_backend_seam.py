@@ -14,6 +14,8 @@ class _FakeNativeBatchEngine:
         self.flushed = 0
         self.current_versions = {}
         self.version_counters = {}
+        self.entity_versions = {}
+        self.graph_edges = []
         self.prune_preview_result = {"entities_removed": 0, "version_nodes_removed": 0, "edges_removed": 0}
         self.prune_apply_result = {
             "removed_entities": [],
@@ -41,6 +43,8 @@ class _FakeNativeBatchEngine:
         self.recorded_graph_events.clear()
         self.current_versions.clear()
         self.version_counters.clear()
+        self.entity_versions.clear()
+        self.graph_edges.clear()
 
     def record_graph_event(self, payload):
         self.recorded_graph_events.append(payload)
@@ -92,6 +96,7 @@ class _FakeNativeBatchEngine:
                     self.version_counters[entity_id] = next_version
                     node_id = f"{entity_id}#v{next_version}"
                     self.current_versions[entity_id] = node_id
+                    self.entity_versions.setdefault(entity_id, []).append(node_id)
                     created_nodes.append((node_id, entity_id, next_version, False))
                 return self.current_versions[entity_id]
 
@@ -101,6 +106,7 @@ class _FakeNativeBatchEngine:
                 self.version_counters[entity_id] = next_version
                 node_id = f"{entity_id}#v{next_version}"
                 self.current_versions[entity_id] = node_id
+                self.entity_versions.setdefault(entity_id, []).append(node_id)
                 created_nodes.append((node_id, entity_id, next_version, True))
                 created_edges.append((prev, node_id, "version_transition", "prev_version"))
                 return node_id
@@ -124,6 +130,7 @@ class _FakeNativeBatchEngine:
             post_by_entity = {entity_id: bump(entity_id) for entity_id in sorted(changed)}
             flow_dst = post_by_entity.get(dst_entity, self.current_versions[dst_entity])
             created_edges.append((pre_src, flow_dst, "data_flow", "flow"))
+            self.graph_edges.extend(created_edges)
             self.recorded_graph_events.append(payload)
             results.append(
                 {
@@ -161,6 +168,48 @@ class _FakeNativeBatchEngine:
 
     def graph_current_version_node(self, entity_id):
         return self.current_versions.get(entity_id)
+
+    def _resolve_query_nodes(self, token):
+        if "#v" in str(token):
+            return [token]
+        return list(self.entity_versions.get(token, []))
+
+    def graph_has_path(self, src, dst):
+        if src == dst:
+            return src in self.entity_versions or "#v" in str(src)
+        starts = set(self._resolve_query_nodes(src))
+        targets = set(self._resolve_query_nodes(dst))
+        queue = list(starts)
+        seen = set(starts)
+        while queue:
+            cur = queue.pop(0)
+            if cur in targets:
+                return True
+            for edge_src, edge_dst, *_rest in self.graph_edges:
+                if edge_src == cur and edge_dst not in seen:
+                    seen.add(edge_dst)
+                    queue.append(edge_dst)
+        return False
+
+    def graph_shortest_path_len(self, src, dst):
+        return 0 if src == dst and self.graph_has_path(src, dst) else (1 if self.graph_has_path(src, dst) else None)
+
+    def graph_ac_min_size(self, src, dst):
+        return 1 if self.graph_has_path(src, dst) or "#v" in str(src) or "#v" in str(dst) else None
+
+    def graph_path_factor(self, src, dst):
+        size = self.graph_ac_min_size(src, dst)
+        return None if size is None else float(size)
+
+    def graph_dependency_strength(self, src, dst):
+        size = self.graph_ac_min_size(src, dst)
+        return 0.0 if not size else 1.0 / float(size)
+
+    def graph_path_factors(self, pairs):
+        return [self.graph_path_factor(src, dst) for src, dst in pairs]
+
+    def graph_ancestor_stats(self):
+        return (len(self.graph_edges), len(self.graph_edges), False)
 
     def graph_prune_preview(
         self,
@@ -343,6 +392,21 @@ def test_provenance_graph_native_write_primary_matches_python_graph(monkeypatch)
     assert len(native_graph.version_nodes) == len(python_graph.version_nodes)
     assert native_graph.has_path("proc:p1", "proc:p2") == python_graph.has_path("proc:p1", "proc:p2")
     assert native_graph.path_factor("proc:p1", "proc:p2") == python_graph.path_factor("proc:p1", "proc:p2")
+
+
+def test_provenance_graph_native_query_primary_skips_python_ancestor_index(monkeypatch):
+    monkeypatch.setenv("HOLMES_NATIVE_GRAPH_WRITE_PRIMARY", "1")
+    monkeypatch.setenv("HOLMES_NATIVE_GRAPH_QUERY_PRIMARY", "1")
+    native_backend = RustNativeBackend(_FakeRustModule())
+    graph = ProvenanceGraph(native_backend=native_backend)
+
+    graph.add_event(Event(event_id="e1", ts="2025-01-01T00:00:00Z", event_type="proc_to_file", subject="proc:p1", object="file:f1", raw={}))
+    graph.add_event(Event(event_id="e2", ts="2025-01-01T00:00:01Z", event_type="read", subject="proc:p2", object="file:f1", raw={}))
+
+    assert graph._native_graph_query_primary_enabled is True  # noqa: SLF001
+    assert graph.path_factor("proc:p1", "proc:p2") == 1.0
+    assert graph._min_dist_from_ancestor == {}  # noqa: SLF001
+    assert graph._ancestor_index_dirty is True  # noqa: SLF001
 
 
 def test_provenance_graph_stops_forwarding_after_backend_swap_to_noop():

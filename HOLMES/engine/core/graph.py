@@ -238,6 +238,11 @@ class ProvenanceGraph:
         ) and (
             os.getenv("HOLMES_NATIVE_GRAPH_WRITE_PRIMARY", "0").strip().lower() in {"1", "true", "yes", "on"}
         )
+        self._native_graph_query_primary_enabled = self._native_graph_write_primary_enabled and bool(
+            getattr(self._native_backend, "graph_query_primary_available", False)
+        ) and (
+            os.getenv("HOLMES_NATIVE_GRAPH_QUERY_PRIMARY", "0").strip().lower() in {"1", "true", "yes", "on"}
+        )
         self._pending_native_graph_payloads: list[dict] = []
         native_shadow_check_raw = os.getenv("HOLMES_NATIVE_SHADOW_CHECK", "0").strip().lower()
         self._native_graph_shadow_check_enabled = self._native_graph_shadow_enabled and (
@@ -257,6 +262,11 @@ class ProvenanceGraph:
             getattr(self._native_backend, "graph_write_primary_available", False)
         ) and (
             os.getenv("HOLMES_NATIVE_GRAPH_WRITE_PRIMARY", "0").strip().lower() in {"1", "true", "yes", "on"}
+        )
+        self._native_graph_query_primary_enabled = self._native_graph_write_primary_enabled and bool(
+            getattr(self._native_backend, "graph_query_primary_available", False)
+        ) and (
+            os.getenv("HOLMES_NATIVE_GRAPH_QUERY_PRIMARY", "0").strip().lower() in {"1", "true", "yes", "on"}
         )
         self._pending_native_graph_payloads = []
         native_shadow_check_raw = os.getenv("HOLMES_NATIVE_SHADOW_CHECK", "0").strip().lower()
@@ -670,7 +680,9 @@ class ProvenanceGraph:
         else:
             self._runtime_edge_count += 1
 
-        if edge_type == EdgeType.DATA_FLOW:
+        if self._native_graph_query_primary_enabled:
+            self._ancestor_index_dirty = True
+        elif edge_type == EdgeType.DATA_FLOW:
             if self.ancestor_index_mode == "incremental":
                 self._propagate_ancestor_distance_delta(src_node, dst_node, edge_type)
             else:
@@ -948,6 +960,8 @@ class ProvenanceGraph:
             return None
         if self._native_graph_write_primary_enabled and not event.is_memory_object:
             return self._add_event_native_write_primary(event)
+        if self._native_graph_query_primary_enabled:
+            self._native_graph_query_primary_enabled = False
         if self._native_graph_shadow_enabled:
             self._pending_native_graph_payloads.append(self._native_graph_payload_for_event(event))
         if not self._detailed_graph_timers:
@@ -1252,7 +1266,9 @@ class ProvenanceGraph:
                     )
                     self.entity_versions[entity_id].append(node_id)
                     self.nodes.add(entity_id)
-                    if not self._use_on_demand_ancestor:
+                    if self._native_graph_query_primary_enabled:
+                        self._ancestor_index_dirty = True
+                    elif not self._use_on_demand_ancestor:
                         self._ancestors_by_node[node_id] = {node_id}
                         self._min_dist_from_ancestor[node_id] = {node_id: 0}
                 if self._version_counter[entity_id] < version:
@@ -1285,7 +1301,7 @@ class ProvenanceGraph:
                 edge_type_raw = str(item[2])
                 relation = str(item[3])
                 edge_type = EdgeType.VERSION_TRANSITION if edge_type_raw == "version_transition" else EdgeType.DATA_FLOW
-                if edge_type == EdgeType.VERSION_TRANSITION:
+                if edge_type == EdgeType.VERSION_TRANSITION and not self._native_graph_query_primary_enabled:
                     self._inherit_zero_cost_ancestor_state(src_node, dst_node)
                 self._mirror_native_graph_edge_fast(src_node, dst_node, event, edge_type, relation)
                 edges_linked_this_event += 1
@@ -1726,6 +1742,10 @@ class ProvenanceGraph:
             self.add_event(event)
 
     def has_path(self, src: str, dst: str) -> bool:
+        if self._native_graph_query_primary_enabled:
+            value = self._native_backend.graph_has_path(src, dst)
+            if value is not None:
+                return bool(value)
         return self.path(src, dst) is not None
 
     def has_path_fast(self, src: str, dst: str) -> bool:
@@ -1734,6 +1754,10 @@ class ProvenanceGraph:
 
         This avoids shortest-path BFS when only connectivity is needed.
         """
+        if self._native_graph_query_primary_enabled:
+            value = self._native_backend.graph_has_path(src, dst)
+            if value is not None:
+                return bool(value)
         if src == dst:
             return True
         src_nodes = set(self._resolve_query_nodes(src))
@@ -1820,6 +1844,8 @@ class ProvenanceGraph:
         - If no src -> dst path exists, returns None.
         - If src == dst and the node exists, returns 0.
         """
+        if self._native_graph_query_primary_enabled:
+            return self._native_backend.graph_shortest_path_len(src, dst)
         if src == dst:
             return 0 if src in self.nodes or src in self.version_nodes else None
         if self._use_on_demand_ancestor:
@@ -1924,6 +1950,8 @@ class ProvenanceGraph:
         return self.exact_mac_size(src, dst)
 
     def exact_mac_size(self, src: str, dst: str) -> int | None:
+        if self._native_graph_query_primary_enabled:
+            return self._native_backend.graph_ac_min_size(src, dst)
         if not self._use_on_demand_ancestor:
             self._ensure_ancestor_index()
         if src in self.version_nodes or dst in self.version_nodes:
@@ -1942,6 +1970,10 @@ class ProvenanceGraph:
         """
         Backward-compatible alias derived from exact MAC size.
         """
+        if self._native_graph_query_primary_enabled:
+            value = self._native_backend.graph_dependency_strength(src, dst)
+            if value is not None:
+                return float(value)
         self._ensure_ancestor_index()
         mac_size = self.exact_mac_size(src, dst)
         if mac_size is None or mac_size <= 0:
@@ -2155,6 +2187,8 @@ class ProvenanceGraph:
         """
         Unified path-factor definition: exact |MAC|.
         """
+        if self._native_graph_query_primary_enabled:
+            return self._native_backend.graph_path_factor(src, dst)
         self._ensure_ancestor_index()
         mac_size = self.exact_mac_size(src, dst)
         if mac_size is None:
@@ -2168,6 +2202,11 @@ class ProvenanceGraph:
         - Unreachable is normalized to None.
         """
         return self.path_factor(src, dst)
+
+    def path_factors_for_edges(self, pairs: list[tuple[str, str]]) -> list[float | None]:
+        if self._native_graph_query_primary_enabled:
+            return self._native_backend.graph_path_factors(pairs)
+        return [self.path_factor(src, dst) for src, dst in pairs]
 
     def path(self, src: str, dst: str) -> list[str] | None:
         """Return one shortest path from src to dst if it exists."""
