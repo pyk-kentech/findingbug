@@ -39,6 +39,9 @@ class NativeEngineBackend(Protocol):
     def apply_graph_payloads(self, payloads: list[dict]) -> list[dict | None]:
         ...
 
+    def apply_graph_payloads_compact(self, payloads: list[dict]) -> list[dict | None]:
+        ...
+
     def flush(self) -> None:
         ...
 
@@ -156,6 +159,9 @@ class NoopNativeBackend:
 
     def apply_graph_payloads(self, payloads: list[dict]) -> list[dict | None]:
         return [None for _payload in payloads]
+
+    def apply_graph_payloads_compact(self, payloads: list[dict]) -> list[dict | None]:
+        return self.apply_graph_payloads(payloads)
 
     def flush(self) -> None:
         return None
@@ -372,6 +378,20 @@ class RustNativeBackend:
         except AttributeError:
             self.record_graph_payloads(payloads)
             return [None for _payload in payloads]
+        self.graph_record_ffi_call_time_seconds += time.perf_counter() - ffi_started
+        self.graph_record_event_count += len(payloads)
+        return list(results)
+
+    def apply_graph_payloads_compact(self, payloads: list[dict]) -> list[dict | None]:
+        if not payloads:
+            return []
+        if not hasattr(self._engine, "apply_graph_payloads_compact"):
+            return self.apply_graph_payloads(payloads)
+        payload_started = time.perf_counter()
+        self.graph_record_payload_encode_time_seconds += time.perf_counter() - payload_started
+        ffi_started = time.perf_counter()
+        self.graph_record_ffi_call_count += 1
+        results = self._engine.apply_graph_payloads_compact(payloads)
         self.graph_record_ffi_call_time_seconds += time.perf_counter() - ffi_started
         self.graph_record_event_count += len(payloads)
         return list(results)

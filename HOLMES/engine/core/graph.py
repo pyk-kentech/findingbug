@@ -243,6 +243,10 @@ class ProvenanceGraph:
         ) and (
             os.getenv("HOLMES_NATIVE_GRAPH_QUERY_PRIMARY", "0").strip().lower() in {"1", "true", "yes", "on"}
         )
+        self._native_graph_skip_python_edge_indexes_enabled = self._native_graph_query_primary_enabled and (
+            os.getenv("HOLMES_NATIVE_GRAPH_SKIP_PY_EDGE_INDEXES", "1").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
         self._pending_native_graph_payloads: list[dict] = []
         native_shadow_check_raw = os.getenv("HOLMES_NATIVE_SHADOW_CHECK", "0").strip().lower()
         self._native_graph_shadow_check_enabled = self._native_graph_shadow_enabled and (
@@ -267,6 +271,10 @@ class ProvenanceGraph:
             getattr(self._native_backend, "graph_query_primary_available", False)
         ) and (
             os.getenv("HOLMES_NATIVE_GRAPH_QUERY_PRIMARY", "0").strip().lower() in {"1", "true", "yes", "on"}
+        )
+        self._native_graph_skip_python_edge_indexes_enabled = self._native_graph_query_primary_enabled and (
+            os.getenv("HOLMES_NATIVE_GRAPH_SKIP_PY_EDGE_INDEXES", "1").strip().lower()
+            not in {"0", "false", "no", "off"}
         )
         self._pending_native_graph_payloads = []
         native_shadow_check_raw = os.getenv("HOLMES_NATIVE_SHADOW_CHECK", "0").strip().lower()
@@ -654,13 +662,14 @@ class ProvenanceGraph:
         edge_type: EdgeType,
         relation: str,
     ) -> None:
-        if edge_type == EdgeType.VERSION_TRANSITION:
-            self.adj_version_transition[src_node].add(dst_node)
-            self.rev_adj_version_transition[dst_node].add(src_node)
-        else:
-            self.adj_data_flow[src_node].add(dst_node)
-            self.rev_adj_data_flow[dst_node].add(src_node)
-        self._union_adj_dirty = True
+        if not self._native_graph_skip_python_edge_indexes_enabled:
+            if edge_type == EdgeType.VERSION_TRANSITION:
+                self.adj_version_transition[src_node].add(dst_node)
+                self.rev_adj_version_transition[dst_node].add(src_node)
+            else:
+                self.adj_data_flow[src_node].add(dst_node)
+                self.rev_adj_data_flow[dst_node].add(src_node)
+            self._union_adj_dirty = True
 
         runtime_edge: RuntimeEdge | None = None
         if self._store_runtime_edges or self._edge_hooks:
@@ -962,6 +971,7 @@ class ProvenanceGraph:
             return self._add_event_native_write_primary(event)
         if self._native_graph_query_primary_enabled:
             self._native_graph_query_primary_enabled = False
+            self._native_graph_skip_python_edge_indexes_enabled = False
         if self._native_graph_shadow_enabled:
             self._pending_native_graph_payloads.append(self._native_graph_payload_for_event(event))
         if not self._detailed_graph_timers:
@@ -1236,6 +1246,31 @@ class ProvenanceGraph:
             return None
         return self._apply_native_graph_result(event, result)
 
+    def add_event_batch_native_write_primary(self, events: list[Event]) -> list[dict[str, str] | None] | None:
+        if not self._native_graph_write_primary_enabled:
+            return None
+        if any(event.is_memory_object for event in events):
+            return None
+        payloads = [self._native_graph_payload_for_event(event) for event in events]
+        if (
+            self._native_graph_skip_python_edge_indexes_enabled
+            and not self._store_runtime_edges
+            and not self._edge_hooks
+            and hasattr(self._native_backend, "apply_graph_payloads_compact")
+        ):
+            results = self._native_backend.apply_graph_payloads_compact(payloads)
+        else:
+            results = self._native_backend.apply_graph_payloads(payloads)
+        if len(results) != len(events):
+            return None
+        out: list[dict[str, str] | None] = []
+        for event, result in zip(events, results, strict=True):
+            if not isinstance(result, dict):
+                out.append(None)
+                continue
+            out.append(self._apply_native_graph_result(event, result))
+        return out
+
     def _apply_native_graph_result(self, event: Event, result: dict) -> dict[str, str] | None:
         flow_src = result.get("flow_src_version")
         flow_dst = result.get("flow_dst_version")
@@ -1305,6 +1340,15 @@ class ProvenanceGraph:
                     self._inherit_zero_cost_ancestor_state(src_node, dst_node)
                 self._mirror_native_graph_edge_fast(src_node, dst_node, event, edge_type, relation)
                 edges_linked_this_event += 1
+        elif self._native_graph_skip_python_edge_indexes_enabled and not self._store_runtime_edges and not self._edge_hooks:
+            try:
+                compact_edge_count = int(result.get("created_edge_count", 0))
+            except (TypeError, ValueError):
+                compact_edge_count = 0
+            if compact_edge_count > 0:
+                self._runtime_edge_count += compact_edge_count
+                self._ancestor_index_dirty = True
+                edges_linked_this_event += compact_edge_count
         self._edges_linked_total += edges_linked_this_event
         self._max_edges_linked_in_event = max(self._max_edges_linked_in_event, edges_linked_this_event)
         if self._path_factor_cache:

@@ -3022,7 +3022,14 @@ class StreamingEngine:
             updated["magic_scenario_bonus"] = bonus
             updated["magic_scenario_bonus_families"] = sorted(families)
             boosted.append(updated)
-        boosted.sort(key=lambda row: float(row.get("score", 0.0)), reverse=True)
+        boosted.sort(
+            key=lambda row: (
+                -float(row.get("score", 0.0)),
+                -int(row.get("nodes", 0) or 0),
+                -int(row.get("edges", 0) or 0),
+                str(row.get("scenario_id", "")),
+            )
+        )
         return boosted
 
     def _maybe_refresh_scores_online(self, *, force: bool = False) -> None:
@@ -3320,6 +3327,9 @@ class StreamingEngine:
         benign_profile_drop_count: int = 0,
         matcher_elapsed_seconds: float = 0.0,
         matcher_profile: dict[str, int] | None = None,
+        precomputed_node_info: dict[str, str] | None = None,
+        precomputed_graph_elapsed_seconds: float = 0.0,
+        graph_already_applied: bool = False,
     ) -> None:
         self.stats.events += 1
         self._record_throughput_sample()
@@ -3332,9 +3342,13 @@ class StreamingEngine:
             bytes_transferred=event.bytes_transferred,
         )
         self._last_event_ts = event.ts
-        graph_started = time.perf_counter()
-        node_info = self.graph.add_event(event)
-        graph_elapsed = time.perf_counter() - graph_started
+        if not graph_already_applied:
+            graph_started = time.perf_counter()
+            node_info = self.graph.add_event(event)
+            graph_elapsed = time.perf_counter() - graph_started
+        else:
+            node_info = precomputed_node_info
+            graph_elapsed = float(precomputed_graph_elapsed_seconds)
         if node_info is None:
             flush_started = time.perf_counter()
             self._maybe_flush_pending_online_graph_edges(force=True)
@@ -3627,6 +3641,18 @@ class StreamingEngine:
             raw_matches = self.matcher.match_batch(graph=None, rules_subset=self.ruleset.rules, events_batch=events)
             matcher_elapsed = time.perf_counter() - matcher_started
             matcher_profile = dict(self.matcher.last_match_profile)
+            graph_node_infos: list[dict[str, str] | None] | None = None
+            graph_elapsed_per_event = 0.0
+            if not self.use_online_prereq:
+                batch_graph_apply = getattr(self.graph, "add_event_batch_native_write_primary", None)
+                if callable(batch_graph_apply):
+                    graph_started = time.perf_counter()
+                    graph_node_infos = batch_graph_apply(events)
+                    graph_elapsed = time.perf_counter() - graph_started
+                    if graph_node_infos is not None and len(graph_node_infos) == len(events):
+                        graph_elapsed_per_event = graph_elapsed / float(len(events))
+                    else:
+                        graph_node_infos = None
             matches_by_event_id: dict[str, list[TTPMatch]] = defaultdict(list)
             for match in raw_matches:
                 if match.event_ids:
@@ -3641,7 +3667,9 @@ class StreamingEngine:
                 if row.get("reason") == "benign_profile_drop":
                     benign_profile_drop_count_by_event_id[event_id] += 1
             first_event = True
-            for event in events:
+            for event_index, event in enumerate(events):
+                graph_already_applied = graph_node_infos is not None
+                node_info = graph_node_infos[event_index] if graph_node_infos is not None else None
                 self.process_event_with_precomputed_matches(
                     event,
                     raw_matches=matches_by_event_id.get(event.event_id, []),
@@ -3649,6 +3677,9 @@ class StreamingEngine:
                     benign_profile_drop_count=benign_profile_drop_count_by_event_id.get(event.event_id, 0),
                     matcher_elapsed_seconds=matcher_elapsed if first_event else 0.0,
                     matcher_profile=matcher_profile if first_event else None,
+                    precomputed_node_info=node_info,
+                    precomputed_graph_elapsed_seconds=graph_elapsed_per_event if graph_already_applied else 0.0,
+                    graph_already_applied=graph_already_applied,
                 )
                 first_event = False
             return len(events)

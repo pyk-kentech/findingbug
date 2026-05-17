@@ -302,7 +302,14 @@ def rank_hsg_scenarios(
             )
         )
 
-    scenarios.sort(key=lambda x: (float(x["score"]), int(x["nodes"]), int(x["edges"])), reverse=True)
+    scenarios.sort(
+        key=lambda x: (
+            -float(x["score"]),
+            -int(x["nodes"]),
+            -int(x["edges"]),
+            str(x.get("scenario_id", "")),
+        )
+    )
     scenarios = scenarios[:top_k]
     while len(scenarios) < top_k:
         score_legacy = 0.0
