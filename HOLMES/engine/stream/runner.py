@@ -423,7 +423,7 @@ class StreamingEngine:
             if self.alerts_path is not None
             else None
         )
-        self._suppress_alert_artifacts = False
+        self._suppress_alert_artifacts = _env_flag_enabled("HOLMES_SUPPRESS_ALERT_ARTIFACTS", default=False)
         self.magic_scenario_score_bonus_by_family = _parse_family_float_map(
             os.getenv("HOLMES_MAGIC_SCENARIO_SCORE_BONUS_BY_FAMILY", "exfil=25.0")
         )

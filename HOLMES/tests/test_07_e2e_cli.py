@@ -332,7 +332,7 @@ def test_render_report_separates_campaign_coverage_from_representative_traces(tm
     report = render_report(run_dir, top_k=5)
 
     assert "Campaign Coverage Finding" in report
-    assert "Representative Trace Findings" in report
+    assert "Representative Findings" in report
     assert "Representative evidence summary:" in report
     assert "Full entity list retained in alerts.jsonl." in report
     assert "1. summary-campaign-1" in report

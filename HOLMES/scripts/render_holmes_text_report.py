@@ -328,10 +328,10 @@ def render_report(run_dir: Path, *, top_k: int) -> str:
             _append_representative_evidence_summary(lines, alert)
             lines.append("")
 
-    lines.append("Representative Trace Findings")
+    lines.append("Representative Findings")
     representative_alerts = sorted(trace_alerts, key=_representative_trace_sort_key, reverse=True)
     if not representative_alerts:
-        lines.append("- No non-aggregate trace findings crossed the configured threshold.")
+        lines.append("- No non-aggregate findings crossed the configured threshold.")
         lines.append("")
     for idx, alert in enumerate(representative_alerts[: max(1, top_k)], start=1):
         _append_alert_detail(
