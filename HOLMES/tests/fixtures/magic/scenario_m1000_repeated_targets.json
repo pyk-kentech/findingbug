@@ -1,0 +1,92 @@
+{
+  "env": {
+    "HOLMES_MAGIC_ENABLE": "1",
+    "HOLMES_MAGIC_MODE": "stub",
+    "HOLMES_MAGIC_COOLDOWN_SECONDS": "600",
+    "HOLMES_MAGIC_DEDUP_MODE_BY_FAMILY": "network=object_only,credential=object_only"
+  },
+  "event": {
+    "event_id": "e-seed",
+    "ts": "2025-01-10T00:00:00Z",
+    "event_type": "proc_to_ip",
+    "subject": "proc:seed",
+    "object": "ip:1.1.1.1",
+    "raw": {
+      "Image": "/usr/bin/curl",
+      "DestinationIp": "1.1.1.1"
+    }
+  },
+  "results": [
+    {
+      "source": "magic",
+      "anomaly_id": "a1",
+      "synthetic_rule_id": "MAGIC_ANOMALOUS_NETWORK_PATH",
+      "stage": "Establish Foothold",
+      "severity": 6.8,
+      "anomaly_score": 1.9,
+      "subject_entity": "proc:a",
+      "object_entity": "ip:128.55.12.10",
+      "entities": ["proc:a", "ip:128.55.12.10"],
+      "metadata": {
+        "heuristic": "rare_external_connect",
+        "magic_family": "network"
+      },
+      "event_ids": ["e1"]
+    },
+    {
+      "source": "magic",
+      "anomaly_id": "a2",
+      "synthetic_rule_id": "MAGIC_ANOMALOUS_NETWORK_PATH",
+      "stage": "Establish Foothold",
+      "severity": 6.8,
+      "anomaly_score": 1.9,
+      "subject_entity": "proc:b",
+      "object_entity": "ip:128.55.12.10",
+      "entities": ["proc:b", "ip:128.55.12.10"],
+      "metadata": {
+        "heuristic": "rare_external_connect",
+        "magic_family": "network"
+      },
+      "event_ids": ["e2"]
+    },
+    {
+      "source": "magic",
+      "anomaly_id": "a3",
+      "synthetic_rule_id": "MAGIC_ANOMALOUS_CREDENTIAL_ACCESS",
+      "stage": "Initial Compromise",
+      "severity": 6.9,
+      "anomaly_score": 1.93,
+      "subject_entity": "proc:a",
+      "object_entity": "file:/etc/shadow",
+      "entities": ["proc:a", "file:/etc/shadow"],
+      "metadata": {
+        "heuristic": "credential_file_access",
+        "magic_family": "credential"
+      },
+      "event_ids": ["e3"]
+    },
+    {
+      "source": "magic",
+      "anomaly_id": "a4",
+      "synthetic_rule_id": "MAGIC_ANOMALOUS_CREDENTIAL_ACCESS",
+      "stage": "Initial Compromise",
+      "severity": 6.9,
+      "anomaly_score": 1.93,
+      "subject_entity": "proc:b",
+      "object_entity": "file:/etc/shadow",
+      "entities": ["proc:b", "file:/etc/shadow"],
+      "metadata": {
+        "heuristic": "credential_file_access",
+        "magic_family": "credential"
+      },
+      "event_ids": ["e4"]
+    }
+  ],
+  "expected": {
+    "emitted_rule_ids": [
+      "MAGIC_ANOMALOUS_CREDENTIAL_ACCESS",
+      "MAGIC_ANOMALOUS_NETWORK_PATH"
+    ],
+    "dedup_total": 2
+  }
+}

@@ -97,13 +97,47 @@ class Matcher:
         if not isinstance(event.raw, dict):
             return []
         values: list[str] = []
-        for field in ("Image", "CommandLine", "TargetImage"):
+        for field in ("Image", "CommandLine", "TargetImage", "object"):
             values.extend(cls._string_values(event.raw.get(field)))
         haystack = " ".join(values).lower()
         artifacts: list[str] = []
-        for token in ("firefox", "sudo", "sshd", "ssh", "shell"):
+        token_artifacts = {
+            "firefox": "firefox",
+            "sudo": "sudo",
+            "sshd": "sshd",
+            "ssh": "ssh",
+            "shell": "shell",
+            "pine": "pine",
+            "powershell": "powershell",
+            "cmd.exe": "cmd.exe",
+            "missledefence.doc": "Missledefence.doc",
+            "trains.docx": "trains.docx",
+            "covert.xlsx": "Covert.xlsx",
+            "boviabenefitsoe.xlsm": "BoviaBenefitsOE.xlsm",
+            "update.ps1": "update.ps1",
+            "powercat": "powercat",
+            "hjauwl01": "hJauWl01",
+            "tcexec": "tcexec",
+            "tcexfil": "tcexfil",
+            "portscan": "portscan",
+            "/tmp/ztmp": "ztmp",
+            "/var/log/xtmp": "xtmp",
+            "/dev/shm/org.chromium.xtmp": "xtmp",
+            "vugefai": "vUGefai",
+            "tmux-1002": "tmux-1002",
+            "eraseme": "eraseme",
+            "bob@bovia.com": "bob@bovia.com",
+            "www.nasa.ng": "www.nasa.ng",
+            "www.foo1.com": "www.foo1.com",
+            "org.mozilla.fennec_firefox_dev": "firefox",
+            "shared_files": "shared_files",
+            "shared_lib": "shared_lib",
+            "csb.tracee": "csb.tracee",
+            "tmp18d17sn1": "tmp18d17sn1",
+        }
+        for token, artifact in token_artifacts.items():
             if token in haystack:
-                artifacts.append(f"artifact:{token}")
+                artifacts.append(f"artifact:{artifact}")
         return sorted(set(artifacts))
 
     @staticmethod

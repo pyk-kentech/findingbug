@@ -10,7 +10,7 @@ import time
 from engine.core.graph import ProvenanceGraph
 from engine.core.matcher import Matcher
 from engine.hsg.builder import load_graph_path_allowlist
-from engine.io.events import count_raw_records_jsonl, iter_raw_records_jsonl, load_events_jsonl
+from engine.io.events import count_raw_records_jsonl, iter_holmes_intermediate_records_jsonl, load_events_jsonl
 from engine.noise.filter import NoiseConfig, apply_noise_filter, load_noise_config
 from engine.noise.trainer import save_benign_noise_model, train_benign_noise_model
 from engine.rules.schema import load_rules
@@ -51,6 +51,27 @@ class _ProgressBar:
         if force:
             sys.stdout.write("\n")
             sys.stdout.flush()
+
+
+def _write_progress(
+    output_path: str | Path,
+    *,
+    phase: str,
+    raw_records_total: int,
+    events_processed: int,
+    total_events: int | None,
+) -> None:
+    p = Path(output_path) / "debug" / "progress.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, object] = {
+        "phase": phase,
+        "raw_records_total": int(raw_records_total),
+        "events_processed": int(events_processed),
+        "total_events": int(total_events) if total_events is not None else None,
+    }
+    if total_events and total_events > 0:
+        payload["pct"] = round((float(events_processed) / float(total_events)) * 100.0, 4)
+    p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 def _parse_paper_weights(raw: str) -> list[float]:
@@ -132,7 +153,10 @@ def run_pipeline(
     matcher_batch_size: int = 50000,
     ancestor_index_mode: str = "incremental",
     progress: bool = True,
+    output_mode: str | None = None,
 ) -> dict:
+    if output_mode is not None and output_mode not in {"full-accurate", "full-summary"}:
+        raise ValueError("output_mode must be one of: full-accurate, full-summary")
     if prereq_policy not in {"dst_only", "union"}:
         raise ValueError("prereq_policy must be one of: dst_only, union")
     effective_ancestor_index_mode = str(ancestor_index_mode).strip().lower()
@@ -252,9 +276,28 @@ def run_pipeline(
     except ValueError:
         process_batch_size = 5000
     total_records = count_raw_records_jsonl(events_path) if progress else 0
-    progress_bar = _ProgressBar(total=total_records, enabled=bool(progress), label="events")
+    if progress:
+        _write_progress(
+            output_path,
+            phase="counting_events",
+            raw_records_total=total_records,
+            events_processed=0,
+            total_events=None,
+        )
+    # run_pipeline is canonical event-only now, so every non-empty JSONL record is
+    # one normalized event. Avoid a second full-file normalization pass on 5M runs.
+    total_events = total_records if progress else 0
+    if progress:
+        _write_progress(
+            output_path,
+            phase="counting_normalized_events",
+            raw_records_total=total_records,
+            events_processed=0,
+            total_events=total_events,
+        )
+    progress_bar = _ProgressBar(total=total_events, enabled=bool(progress), label="events")
     processed = 0
-    raw_source = iter_raw_records_jsonl(events_path)
+    raw_source = iter_holmes_intermediate_records_jsonl(events_path)
     batch: list = []
     for event in iter_parsed_events_parallel(
         raw_source,
@@ -267,9 +310,25 @@ def run_pipeline(
         processed += engine.process_event_batch(batch)
         batch = []
         progress_bar.render(processed, force=False)
+        if progress:
+            _write_progress(
+                output_path,
+                phase="processing_events",
+                raw_records_total=total_records,
+                events_processed=processed,
+                total_events=total_events,
+            )
     if batch:
         processed += engine.process_event_batch(batch)
         progress_bar.render(processed, force=False)
+        if progress:
+            _write_progress(
+                output_path,
+                phase="processing_events",
+                raw_records_total=total_records,
+                events_processed=processed,
+                total_events=total_events,
+            )
     if progress:
         progress_bar.render(processed, force=True)
 
@@ -295,7 +354,16 @@ def run_pipeline(
         )
         engine._refresh_scores()  # noqa: SLF001
 
-    return engine.write_snapshot(output_path)
+    result = engine.write_snapshot(output_path, output_mode=output_mode)
+    if progress:
+        _write_progress(
+            output_path,
+            phase="completed",
+            raw_records_total=total_records,
+            events_processed=processed,
+            total_events=total_events,
+        )
+    return result
 
 
 def train_noise_model_pipeline(
@@ -665,6 +733,17 @@ def _build_parser() -> argparse.ArgumentParser:
         default="incremental",
         help="Graph ancestor/distance index maintenance mode. Use 'lazy' to defer heavy cache rebuilds until graph path queries are actually needed.",
     )
+    parser.add_argument(
+        "--output-mode",
+        dest="output_mode",
+        choices=("full-accurate", "full-summary"),
+        default=None,
+        help=(
+            "Output artifact layer. full-accurate writes summary, matches, HSG, result, and story. "
+            "full-summary writes lightweight summary, alerts, family report, and story only. "
+            "When omitted, HOLMES_SUMMARY_LITE remains supported."
+        ),
+    )
     return parser
 
 
@@ -726,6 +805,7 @@ def main() -> int:
             matcher_batch_size=max(1, int(args.matcher_batch_size)),
             ancestor_index_mode=str(args.ancestor_index_mode),
             progress=not bool(args.no_progress),
+            output_mode=args.output_mode,
         )
     return 0
 

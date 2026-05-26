@@ -605,6 +605,273 @@ def test_darpa_rules_match_theia_canonical_process_fields():
     assert "artifact:sudo" in entities_by_event["theia-mmap"]
 
 
+def test_darpa_rules_match_fivedirections_canonical_evidence_fields():
+    ruleset = load_rules(Path(__file__).resolve().parents[1] / "rules" / "darpa_tc_e3_rules.yaml")
+    rows = [
+        {
+            "event_id": "fd-doc",
+            "ts": "1",
+            "event_type": "event_open",
+            "subject": "proc_guid:word",
+            "object": r"file:\Device\HarddiskVolume2\Users\admin\Desktop\Assets\office\Missledefence.doc",
+            "ta1_parser": "fivedirections",
+            "cdr": {
+                "semantic_relations": [
+                    {
+                        "relation": "read",
+                        "src": "proc_guid:word",
+                        "dst": r"file:\Device\HarddiskVolume2\Users\admin\Desktop\Assets\office\Missledefence.doc",
+                    }
+                ]
+            },
+        },
+        {
+            "event_id": "fd-powershell",
+            "ts": "2",
+            "event_type": "event_execute",
+            "subject": "proc_guid:parent",
+            "object": r"file:C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "Image": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "CommandLine": r"powershell.exe -ExecutionPolicy Bypass",
+            "ta1_parser": "fivedirections",
+            "cdr": {
+                "semantic_relations": [
+                    {
+                        "relation": "execute",
+                        "src": "proc_guid:parent",
+                        "dst": r"file:C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                    }
+                ]
+            },
+        },
+        {
+            "event_id": "fd-hosts",
+            "ts": "3",
+            "event_type": "event_read",
+            "subject": "proc_guid:proc",
+            "object": r"file:C:\Windows\System32\drivers\etc\hosts",
+            "ta1_parser": "fivedirections",
+            "cdr": {
+                "semantic_relations": [
+                    {
+                        "relation": "read",
+                        "src": "proc_guid:proc",
+                        "dst": r"file:C:\Windows\System32\drivers\etc\hosts",
+                    }
+                ]
+            },
+        },
+    ]
+    events = [normalize_event(row, idx) for idx, row in enumerate(rows, start=1)]
+
+    matches = Matcher().match_batch(None, ruleset.rules, events)
+    pairs = {(match.event_ids[0], match.rule_id) for match in matches}
+    entities_by_event = {match.event_ids[0]: set(match.entities) for match in matches}
+
+    assert ("fd-doc", "DARPA_FIVEDIRECTIONS_ATTACK_DOCUMENT_ACCESS") in pairs
+    assert ("fd-powershell", "DARPA_FIVEDIRECTIONS_WINDOWS_SHELL_OR_SCRIPT_EXEC") in pairs
+    assert ("fd-hosts", "DARPA_FIVEDIRECTIONS_HOSTS_RECON") in pairs
+    assert "artifact:Missledefence.doc" in entities_by_event["fd-doc"]
+    assert "artifact:powershell" in entities_by_event["fd-powershell"]
+
+
+def test_darpa_rules_match_trace_canonical_evidence_fields():
+    ruleset = load_rules(Path(__file__).resolve().parents[1] / "rules" / "darpa_tc_e3_trace_rules.yaml")
+    rows = [
+        {
+            "event_id": "trace-ztmp",
+            "ts": "1",
+            "event_type": "event_write",
+            "subject": "proc_guid:firefox",
+            "object": "file:/tmp/ztmp",
+            "ta1_parser": "trace",
+            "cdr": {"semantic_relations": [{"relation": "write", "src": "proc_guid:firefox", "dst": "file:/tmp/ztmp"}]},
+        },
+        {
+            "event_id": "trace-tcexec",
+            "ts": "2",
+            "event_type": "event_execute",
+            "subject": "proc_guid:pine",
+            "object": "file:/home/admin/Desktop/tcexec",
+            "Image": "/home/admin/Desktop/tcexec",
+            "CommandLine": "/home/admin/Desktop/tcexec",
+            "ta1_parser": "trace",
+            "cdr": {
+                "semantic_relations": [
+                    {"relation": "execute", "src": "proc_guid:pine", "dst": "file:/home/admin/Desktop/tcexec"}
+                ]
+            },
+        },
+        {
+            "event_id": "trace-tcexfil",
+            "ts": "3",
+            "event_type": "event_write",
+            "subject": "proc_guid:pine",
+            "object": "file:/tmp/tcexfil",
+            "Image": "/tmp/tcexfil",
+            "CommandLine": "./pine",
+            "ta1_parser": "trace",
+            "cdr": {"semantic_relations": [{"relation": "write", "src": "proc_guid:pine", "dst": "file:/tmp/tcexfil"}]},
+        },
+        {
+            "event_id": "trace-portscan",
+            "ts": "4",
+            "event_type": "event_loadlibrary",
+            "subject": "proc_guid:micro",
+            "object": "file:/usr/bin/python3",
+            "Image": "/usr/bin/python3",
+            "CommandLine": "/usr/bin/python3 /usr/lib/command-not-found -- portscan",
+            "ta1_parser": "trace",
+            "cdr": {
+                "semantic_relations": [
+                    {"relation": "write", "src": "proc_guid:micro", "dst": "file:/usr/bin/python3"}
+                ]
+            },
+        },
+    ]
+    events = [normalize_event(row, idx) for idx, row in enumerate(rows, start=1)]
+
+    matches = Matcher().match_batch(None, ruleset.rules, events)
+    pairs = {(match.event_ids[0], match.rule_id) for match in matches}
+    entities_by_event = {match.event_ids[0]: set(match.entities) for match in matches}
+
+    assert ("trace-ztmp", "DARPA_TRACE_STAGED_PAYLOAD_FILE") in pairs
+    assert ("trace-tcexec", "DARPA_TRACE_TCE_EXEC") in pairs
+    assert ("trace-tcexfil", "DARPA_TRACE_TCEXFIL_FILE") in pairs
+    assert ("trace-portscan", "DARPA_TRACE_PORTSCAN_COMMAND") in pairs
+    assert "artifact:ztmp" in entities_by_event["trace-ztmp"]
+    assert "artifact:tcexec" in entities_by_event["trace-tcexec"]
+    assert "artifact:tcexfil" in entities_by_event["trace-tcexfil"]
+    assert "artifact:pine" in entities_by_event["trace-tcexfil"]
+    assert "artifact:portscan" in entities_by_event["trace-portscan"]
+
+
+def test_darpa_rules_match_cadets_canonical_evidence_fields():
+    ruleset = load_rules(Path(__file__).resolve().parents[1] / "rules" / "darpa_tc_e3_rules.yaml")
+    rows = [
+        {
+            "event_id": "cadets-drop",
+            "ts": "1",
+            "event_type": "event_open",
+            "subject": "proc_guid:proc",
+            "object": "file:/tmp/vUGefai",
+            "Image": "/tmp/vUGefai",
+            "cdr": {"semantic_relations": [{"relation": "read", "src": "proc_guid:proc", "dst": "file:/tmp/vUGefai"}]},
+        },
+        {
+            "event_id": "cadets-mirror",
+            "ts": "2",
+            "event_type": "event_create_object",
+            "subject": "proc_guid:proc",
+            "object": "file:/usr/home/user/eraseme/www.samhsa.gov",
+            "Image": "/usr/home/user/eraseme/www.samhsa.gov",
+            "cdr": {
+                "semantic_relations": [
+                    {"relation": "write", "src": "proc_guid:proc", "dst": "file:/usr/home/user/eraseme/www.samhsa.gov"}
+                ]
+            },
+        },
+        {
+            "event_id": "cadets-callback",
+            "ts": "3",
+            "event_type": "event_write",
+            "subject": "proc_guid:proc",
+            "object": "ip:62.83.155.175",
+            "cdr": {"semantic_relations": [{"relation": "write", "src": "proc_guid:proc", "dst": "ip:62.83.155.175"}]},
+        },
+    ]
+    events = [normalize_event(row, idx) for idx, row in enumerate(rows, start=1)]
+
+    matches = Matcher().match_batch(None, ruleset.rules, events)
+    pairs = {(match.event_ids[0], match.rule_id) for match in matches}
+    entities_by_event = {match.event_ids[0]: set(match.entities) for match in matches}
+
+    assert ("cadets-drop", "DARPA_CADETS_STAGED_PAYLOAD_OR_WEBMIRROR") in pairs
+    assert ("cadets-mirror", "DARPA_CADETS_STAGED_PAYLOAD_OR_WEBMIRROR") in pairs
+    assert ("cadets-callback", "DARPA_CADETS_CALLBACK_IP") in pairs
+    assert "artifact:vUGefai" in entities_by_event["cadets-drop"]
+    assert "artifact:eraseme" in entities_by_event["cadets-mirror"]
+
+
+def test_darpa_rules_match_clearscope_canonical_evidence_fields():
+    ruleset = load_rules(Path(__file__).resolve().parents[1] / "rules" / "darpa_tc_e3_rules.yaml")
+    rows = [
+        {
+            "event_id": "clearscope-bob-account",
+            "ts": "1",
+            "event_type": "event_write",
+            "subject": "proc_guid:email",
+            "object": "file:/data/data/com.android.email/shared_prefs/Account-bob@bovia.com.xml",
+            "Image": "com.android.email",
+            "CommandLine": "com.android.email",
+            "ta1_parser": "clearscope",
+            "cdr": {
+                "semantic_relations": [
+                    {
+                        "relation": "write",
+                        "src": "proc_guid:email",
+                        "dst": "file:/data/data/com.android.email/shared_prefs/Account-bob@bovia.com.xml",
+                    }
+                ]
+            },
+        },
+        {
+            "event_id": "clearscope-phish-ip",
+            "ts": "2",
+            "event_type": "event_connect",
+            "subject": "proc_guid:browser",
+            "object": "ip:208.75.117.3",
+            "Image": "org.mozilla.fennec_firefox_dev",
+            "CommandLine": "org.mozilla.fennec_firefox_dev",
+            "ta1_parser": "clearscope",
+            "cdr": {"semantic_relations": [{"relation": "connect", "src": "proc_guid:browser", "dst": "ip:208.75.117.3"}]},
+        },
+        {
+            "event_id": "clearscope-shared-files",
+            "ts": "3",
+            "event_type": "event_write",
+            "subject": "proc_guid:firefox",
+            "object": "file:/data/data/org.mozilla.fennec_firefox_dev/shared_files",
+            "Image": "org.mozilla.fennec_firefox_dev",
+            "CommandLine": "org.mozilla.fennec_firefox_dev shared_files",
+            "ta1_parser": "clearscope",
+            "cdr": {
+                "semantic_relations": [
+                    {
+                        "relation": "write",
+                        "src": "proc_guid:firefox",
+                        "dst": "file:/data/data/org.mozilla.fennec_firefox_dev/shared_files",
+                    }
+                ]
+            },
+        },
+        {
+            "event_id": "clearscope-drakon-ip",
+            "ts": "4",
+            "event_type": "event_connect",
+            "subject": "proc_guid:shared_files",
+            "object": "ip:140.57.183.17",
+            "Image": "shared_files",
+            "CommandLine": "shared_files",
+            "ta1_parser": "clearscope",
+            "cdr": {"semantic_relations": [{"relation": "connect", "src": "proc_guid:shared_files", "dst": "ip:140.57.183.17"}]},
+        },
+    ]
+    events = [normalize_event(row, idx) for idx, row in enumerate(rows, start=1)]
+
+    matches = Matcher().match_batch(None, ruleset.rules, events)
+    pairs = {(match.event_ids[0], match.rule_id) for match in matches}
+    entities_by_event = {match.event_ids[0]: set(match.entities) for match in matches}
+
+    assert ("clearscope-bob-account", "DARPA_CLEARSCOPE_PHISHING_CREDENTIAL_ARTIFACT") in pairs
+    assert ("clearscope-phish-ip", "DARPA_CLEARSCOPE_PHISHING_CALLBACK_IP") in pairs
+    assert ("clearscope-shared-files", "DARPA_CLEARSCOPE_ANDROID_FIREFOX_DRAKON_ARTIFACT") in pairs
+    assert ("clearscope-drakon-ip", "DARPA_CLEARSCOPE_DRAKON_CALLBACK_IP") in pairs
+    assert "artifact:bob@bovia.com" in entities_by_event["clearscope-bob-account"]
+    assert "artifact:firefox" in entities_by_event["clearscope-shared-files"]
+    assert "artifact:shared_files" in entities_by_event["clearscope-shared-files"]
+
+
 def test_normalize_event_preserves_existing_canonical_cdr_over_adapter_inference():
     row = {
         "event_id": "canonical-theia",

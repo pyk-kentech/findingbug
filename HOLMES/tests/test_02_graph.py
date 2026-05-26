@@ -26,6 +26,26 @@ def test_op_write_flow_process_to_file():
     assert flow_edges[0].src_entity == "proc:p" and flow_edges[0].dst_entity == "file:f"
 
 
+def test_semantic_relation_storage_can_be_disabled(monkeypatch):
+    monkeypatch.setenv("HOLMES_STORE_SEMANTIC_RELATIONS", "0")
+    g = ProvenanceGraph()
+    g.add_event(
+        Event(
+            event_id="e1",
+            ts=None,
+            event_type="write",
+            subject="proc:p",
+            object="file:f",
+            raw={},
+            semantic_relations=(("write", "proc:p", "file:f"),),
+        )
+    )
+
+    assert g.semantic_relations == []
+    assert not g.semantic_adj
+    assert g.has_path("proc:p", "file:f") is True
+
+
 def test_op_read_flow_file_to_process():
     g = ProvenanceGraph()
     g.add_event(Event(event_id="e1", ts=None, event_type="read", subject="proc:p", object="file:f", raw={}))

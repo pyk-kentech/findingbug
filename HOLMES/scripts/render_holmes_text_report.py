@@ -276,6 +276,10 @@ def _ground_truth_view(run_dir: Path) -> list[str]:
         unreachable = [str(x) for x in scenario.get("unreachable_entity_tokens", []) if isinstance(x, str)]
         if unreachable:
             lines.append(f"  Missing entity tokens: {', '.join(unreachable[:8])}")
+        unobservable = [str(x) for x in scenario.get("unobservable_entity_tokens", []) if isinstance(x, str)]
+        if unobservable:
+            suffix = f" (+{len(unobservable) - 8} more)" if len(unobservable) > 8 else ""
+            lines.append(f"  Unobservable in raw audit log: {', '.join(unobservable[:8])}{suffix}")
     return lines
 
 

@@ -16,10 +16,17 @@ def _record_line(raw: str) -> str:
     return stripped
 
 
-def _write_jsonl_lines(stream: TextIO, output_path: Path, *, max_records: int | None, first_char: str = "") -> int:
+def _write_jsonl_lines(
+    stream: TextIO,
+    output_path: Path,
+    *,
+    max_records: int | None,
+    first_char: str = "",
+    append: bool = False,
+) -> int:
     written = 0
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", encoding="utf-8") as fout:
+    with output_path.open("a" if append else "w", encoding="utf-8") as fout:
         if first_char:
             first_line = first_char + stream.readline()
             raw = _record_line(first_line)
@@ -39,13 +46,13 @@ def _write_jsonl_lines(stream: TextIO, output_path: Path, *, max_records: int | 
     return written
 
 
-def _write_json_array(stream: TextIO, output_path: Path, *, max_records: int | None) -> int:
+def _write_json_array(stream: TextIO, output_path: Path, *, max_records: int | None, append: bool = False) -> int:
     payload = json.load(stream)
     if not isinstance(payload, list):
         raise ValueError("Expected top-level JSON array when input starts with '['")
     written = 0
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", encoding="utf-8") as fout:
+    with output_path.open("a" if append else "w", encoding="utf-8") as fout:
         for item in payload:
             fout.write(json.dumps(item, ensure_ascii=True) + "\n")
             written += 1
@@ -59,6 +66,7 @@ def _convert_stream_to_jsonl(
     stream: TextIO,
     output_path: Path,
     max_records: int | None,
+    append: bool = False,
 ) -> int:
     first = stream.read(1)
     if not first:
@@ -69,11 +77,11 @@ def _convert_stream_to_jsonl(
         probe = stripped[:1]
         stream = io.StringIO(content)
         if probe == "[":
-            return _write_json_array(stream, output_path, max_records=max_records)
-        return _write_jsonl_lines(stream, output_path, max_records=max_records)
+            return _write_json_array(stream, output_path, max_records=max_records, append=append)
+        return _write_jsonl_lines(stream, output_path, max_records=max_records, append=append)
     if first == "[":
-        return _write_json_array(io.StringIO(first + stream.read()), output_path, max_records=max_records)
-    return _write_jsonl_lines(stream, output_path, max_records=max_records, first_char=first)
+        return _write_json_array(io.StringIO(first + stream.read()), output_path, max_records=max_records, append=append)
+    return _write_jsonl_lines(stream, output_path, max_records=max_records, first_char=first, append=append)
 
 
 def convert_input_to_jsonl(
@@ -87,24 +95,28 @@ def convert_input_to_jsonl(
     suffixes = src.suffixes
     if suffixes[-2:] == [".tar", ".gz"]:
         with tarfile.open(src, "r:gz") as tf:
-            member_name = None
-            written = None
+            member_names: list[str] = []
+            written = 0
             for member in tf:
                 if not member.isfile():
                     continue
+                if max_records is not None and written >= max_records:
+                    break
                 extracted = tf.extractfile(member)
                 if extracted is None:
                     continue
-                member_name = member.name
+                member_names.append(member.name)
+                remaining = None if max_records is None else max_records - written
                 with io.TextIOWrapper(extracted, encoding="utf-8") as stream:
-                    written = _convert_stream_to_jsonl(
+                    written += _convert_stream_to_jsonl(
                         stream=stream,
                         output_path=dst,
-                        max_records=max_records,
+                        max_records=remaining,
+                        append=written > 0,
                     )
-                break
-            if member_name is None or written is None:
+            if not member_names:
                 raise RuntimeError(f"No regular file members found in archive: {src}")
+            member_name = member_names[0] if len(member_names) == 1 else member_names
     elif suffixes and suffixes[-1] == ".gz":
         member_name = src.name
         with gzip.open(src, "rt", encoding="utf-8") as stream:

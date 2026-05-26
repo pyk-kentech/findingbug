@@ -286,8 +286,8 @@ def test_graph_gc_backs_off_after_noop_cycle():
     assert engine._graph_gc_cap_trigger_total == 0
 
 
-def test_graph_gc_ignores_interval_when_graph_cap_pressure_hits(monkeypatch):
-    monkeypatch.setenv("HOLMES_GRAPH_MAX_VERSION_NODES", "2")
+def test_graph_gc_ignores_interval_when_graph_hard_cap_pressure_hits(monkeypatch):
+    monkeypatch.setenv("HOLMES_GRAPH_MAX_VERSION_NODES", "1")
 
     ruleset = RuleSet(rules=[])
     engine = StreamingEngine(
@@ -307,7 +307,7 @@ def test_graph_gc_ignores_interval_when_graph_cap_pressure_hits(monkeypatch):
         )
     )
 
-    assert len(engine.graph.version_nodes) >= 2
+    assert len(engine.graph.version_nodes) <= 1
     assert engine._graph_gc_cap_trigger_total == 1
     assert engine._last_graph_gc_events == 1
     assert engine._current_graph_gc_every_events == engine.graph_gc_every_events
@@ -1012,3 +1012,75 @@ def test_stream_summary_exposes_performance_metrics_and_dormant_gc(tmp_path):
     assert "closed_matches_count" in gc
     assert gc["scenario_dormancy_seconds"] == 24 * 60 * 60
     assert graph_gc["retention_days"] == 60
+
+
+def test_compact_summary_store_prunes_event_meta_and_caps_matches(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOLMES_DISABLE_GRAPH_MUTATION", "1")
+    monkeypatch.setenv("HOLMES_COMPACT_SUMMARY_STORE", "1")
+    monkeypatch.setenv("HOLMES_COMPACT_SUMMARY_MATCH_STORE_LIMIT", "2")
+
+    ruleset = RuleSet(
+        rules=[
+            Rule(
+                rule_id="R_INITIAL",
+                name="initial",
+                event_predicate={"event_type": "proc_to_file"},
+                severity=7.0,
+                stage=1,
+            ),
+            Rule(
+                rule_id="R_FOOTHOLD",
+                name="foothold",
+                event_predicate={"event_type": "network_connect"},
+                severity=7.0,
+                stage=2,
+            ),
+        ]
+    )
+    engine = StreamingEngine(
+        ruleset=ruleset,
+        alerts_path=tmp_path / "alerts.jsonl",
+        apt_alert_threshold=7.0,
+        use_online_prereq=False,
+    )
+
+    engine.process_event(
+        Event(
+            event_id="e0",
+            ts="2025-01-01T00:00:00Z",
+            event_type="proc_to_file",
+            subject="artifact:firefox",
+            object="file:/tmp/ztmp",
+            raw={},
+        )
+    )
+    for idx in range(5):
+        engine.process_event(
+            Event(
+                event_id=f"e{idx + 1}",
+                ts=f"2025-01-01T00:00:0{idx + 1}Z",
+                event_type="network_connect",
+                subject=f"proc:p{idx}",
+                object=f"ip:128.55.12.{idx}",
+                raw={},
+            )
+        )
+
+    assert engine.stats.raw_matches == 6
+    assert len(engine.events_by_id) == 0
+    assert len(engine.matches) == 2
+    assert len(engine.graph.version_nodes) == 0
+
+    result = engine.write_snapshot(tmp_path / "compact_out", output_mode="full-summary")
+    summary = result["summary"]
+    assert summary["matches"] == 6
+    assert summary["hsg_nodes"] == 6
+    assert summary["performance_metrics"]["retained_event_meta_count"] == 0
+    alerts = [
+        json.loads(line)
+        for line in (tmp_path / "compact_out" / "alerts.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    campaign = next(alert for alert in alerts if alert["scenario_id"] == "summary-campaign-1")
+    assert set(campaign["achieved_stages"]) == {"Initial Compromise", "Establish Foothold"}
+    assert "artifact:firefox" in campaign["core_entities"]

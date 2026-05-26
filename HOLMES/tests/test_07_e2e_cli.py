@@ -262,6 +262,28 @@ def test_run_pipeline_full_summary_adds_campaign_aggregate_alert(tmp_path, monke
     assert "ip:128.55.12.10" in campaign["core_entities"]
 
 
+def test_summary_lite_campaign_keeps_rare_ips_and_sensitive_files():
+    from engine.stream.runner import StreamingEngine
+
+    ordered = sorted(
+        [
+            "ip:9.9.9.9",
+            "file:/var/log/noise",
+            "file:/etc/shadow",
+            "artifact:firefox",
+            "ip:61.130.69.232",
+            "file:/usr/home/user/eraseme/www.hbo.com/noise.gif",
+        ],
+        key=lambda entity: StreamingEngine._summary_lite_entity_sort_key(
+            entity,
+            {"ip:9.9.9.9": 100, "ip:61.130.69.232": 1}.get(entity, 0),
+        ),
+    )
+
+    assert ordered[:3] == ["artifact:firefox", "file:/etc/shadow", "ip:61.130.69.232"]
+    assert ordered.index("ip:9.9.9.9") < ordered.index("file:/usr/home/user/eraseme/www.hbo.com/noise.gif")
+
+
 def test_render_report_separates_campaign_coverage_from_representative_traces(tmp_path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()

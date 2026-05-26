@@ -209,6 +209,33 @@ def iter_raw_records_jsonl(path: str | Path) -> Iterator[tuple[int, str]]:
             yield idx, line
 
 
+def validate_holmes_intermediate_record(raw: dict[str, Any], index: int) -> None:
+    """Validate the event-only canonical input contract used by run_pipeline."""
+    if not isinstance(raw, dict):
+        raise EventSchemaError(f"Canonical event at line {index} is not a JSON object")
+    if "datum" in raw:
+        raise EventSchemaError(
+            "run_pipeline expects HOLMES canonical event-only JSONL, not raw DARPA/THEIA CDM records. "
+            "Run scripts/normalize_to_holmes_intermediate.py first."
+        )
+    missing = [key for key in ("event_id", "event_type", "subject", "object") if key not in raw]
+    if missing:
+        raise EventSchemaError(
+            f"Canonical event at line {index} is missing required field(s): {', '.join(missing)}"
+        )
+
+
+def iter_holmes_intermediate_records_jsonl(path: str | Path) -> Iterator[tuple[int, str]]:
+    """Stream canonical HOLMES intermediate JSONL records, rejecting raw dataset envelopes."""
+    for idx, line in iter_raw_records_jsonl(path):
+        try:
+            raw = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise EventSchemaError(f"Invalid JSON at line {idx}: {exc}") from exc
+        validate_holmes_intermediate_record(raw, idx)
+        yield idx, line
+
+
 def count_raw_records_jsonl(path: str | Path) -> int:
     """Count non-empty JSONL records."""
     count = 0
@@ -217,12 +244,14 @@ def count_raw_records_jsonl(path: str | Path) -> int:
     return count
 
 
-def load_events_jsonl(path: str | Path) -> Iterator[Event]:
+def load_events_jsonl(path: str | Path, *, require_holmes_intermediate: bool = False) -> Iterator[Event]:
     """Stream events from JSONL and normalize them lazily."""
     for idx, line in iter_raw_records_jsonl(path):
         try:
             raw = json.loads(line)
         except json.JSONDecodeError as exc:
             raise EventSchemaError(f"Invalid JSON at line {idx}: {exc}") from exc
+        if require_holmes_intermediate:
+            validate_holmes_intermediate_record(raw, idx)
 
         yield normalize_event(raw, idx)

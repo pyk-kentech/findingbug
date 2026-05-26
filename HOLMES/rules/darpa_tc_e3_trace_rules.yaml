@@ -635,3 +635,226 @@ rules:
               value:
                 type: literal
                 value: 1000
+
+  - rule_id: DARPA_TRACE_STAGED_PAYLOAD_FILE
+    name: "DARPA TRACE staged payload file"
+    apt_stage: "Initial Compromise"
+    stage: 1
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_create_object
+        - event_write
+        - event_open
+        - event_read
+        - event_close
+        - event_unlink
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_trace
+            - type: selector_ref
+              selector: sel_trace_payload
+      selectors:
+        sel_trace:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "trace"
+        sel_trace_payload:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(/tmp/ztmp|/var/log/xtmp|/dev/shm/org\\.chromium\\.xtmp|/home/admin/Desktop/tcexec)"
+
+  - rule_id: DARPA_TRACE_TCE_EXEC
+    name: "DARPA TRACE tcexec execution"
+    apt_stage: "Establish Foothold"
+    stage: 2
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_execute
+        - event_loadlibrary
+        - event_open
+        - event_mmap
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_trace
+            - type: selector_group
+              quantifier: COUNT
+              count: 1
+              selectors:
+                - sel_cmd
+                - sel_image
+                - sel_object
+      selectors:
+        sel_trace:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "trace"
+        sel_cmd:
+          type: object
+          items:
+            - type: field_match
+              field: CommandLine
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "tcexec"
+        sel_image:
+          type: object
+          items:
+            - type: field_match
+              field: Image
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "tcexec"
+        sel_object:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "tcexec"
+
+  - rule_id: DARPA_TRACE_TCEXFIL_FILE
+    name: "DARPA TRACE tcexfil write"
+    apt_stage: "Exfiltration"
+    stage: 6
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_create_object
+        - event_write
+        - event_close
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_trace
+            - type: selector_ref
+              selector: sel_tcexfil
+      selectors:
+        sel_trace:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "trace"
+        sel_tcexfil:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "/tmp/tcexfil"
+
+  - rule_id: DARPA_TRACE_PORTSCAN_COMMAND
+    name: "DARPA TRACE portscan command"
+    apt_stage: "Internal Recon"
+    stage: 3
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_execute
+        - event_loadlibrary
+        - event_open
+        - event_mmap
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_trace
+            - type: selector_group
+              quantifier: COUNT
+              count: 1
+              selectors:
+                - sel_cmd
+                - sel_image
+                - sel_object
+      selectors:
+        sel_trace:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "trace"
+        sel_cmd:
+          type: object
+          items:
+            - type: field_match
+              field: CommandLine
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "portscan"
+        sel_image:
+          type: object
+          items:
+            - type: field_match
+              field: Image
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "portscan"
+        sel_object:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "portscan"

@@ -156,6 +156,12 @@ class ProvenanceGraph:
         self.semantic_adj: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
         self.semantic_rev_adj: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
         self.semantic_relations: list[tuple[str, str, str]] = []
+        self._store_semantic_relations = os.getenv("HOLMES_STORE_SEMANTIC_RELATIONS", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
         self._memory_vma_current_entity: dict[str, str] = {}
         self._entity_last_seen_ts: dict[str, datetime] = {}
         self._version_last_seen_ts: dict[str, datetime] = {}
@@ -362,6 +368,8 @@ class ProvenanceGraph:
         return event.semantic_relations
 
     def _register_semantic_edge(self, relation: str, src_entity: str, dst_entity: str) -> None:
+        if not self._store_semantic_relations:
+            return
         current_version = self.current_version
         if self._native_graph_shadow_check_enabled:
             src_node = self.current_version_node(src_entity)

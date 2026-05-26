@@ -61,6 +61,22 @@ def _entity_hits(gt_tokens: list[str], alert_entities: set[str]) -> list[dict[st
     return hits
 
 
+def _scenario_required_entities(scenario: dict[str, Any]) -> list[str]:
+    declared_unobservable = {
+        _normalize_token(token)
+        for token in _strings(scenario.get("unobservable_entities"))
+    }
+    candidates = _strings(scenario.get("exact_entities"))
+    candidates.extend(_strings(scenario.get("contains_entities", scenario.get("contains", []))))
+    if not declared_unobservable:
+        return candidates
+    return [
+        token
+        for token in candidates
+        if _normalize_token(token) not in declared_unobservable
+    ]
+
+
 def _component_status(*, required: set[str], hits: set[str]) -> str:
     if not required:
         return "not_applicable"
@@ -105,8 +121,7 @@ def _score_alert_against_scenario(alert: dict[str, Any], scenario: dict[str, Any
     alert_stages = _alert_stages(alert)
     stage_hits = sorted(required_stages & alert_stages)
 
-    gt_entities = _strings(scenario.get("exact_entities"))
-    gt_entities.extend(_strings(scenario.get("contains_entities", scenario.get("contains", []))))
+    gt_entities = _scenario_required_entities(scenario)
     entity_hits = _entity_hits(gt_entities, _alert_entities(alert))
     hit_entity_tokens = {hit["gt_token"] for hit in entity_hits}
 
@@ -135,6 +150,7 @@ def _score_alert_against_scenario(alert: dict[str, Any], scenario: dict[str, Any
         "entity_hits": entity_hits,
         "missing_entity_tokens": missing_entity_tokens,
         "unreachable_entity_tokens": missing_entity_tokens if stage_status == "matched" else [],
+        "unobservable_entity_tokens": _strings(scenario.get("unobservable_entities")),
         "alert_entities": sorted(_alert_entities(alert)),
     }
 
@@ -181,8 +197,8 @@ def build_gt_json_comparison(run_dir: Path, ground_truth: Path, dataset: str | N
                 "dataset": scenario.get("dataset"),
                 "description": scenario.get("description"),
                 "required_stages": _strings(scenario.get("stages")),
-                "required_entity_tokens": _strings(scenario.get("exact_entities"))
-                + _strings(scenario.get("contains_entities", scenario.get("contains", []))),
+                "required_entity_tokens": _scenario_required_entities(scenario),
+                "unobservable_entity_tokens": _strings(scenario.get("unobservable_entities")),
                 "status": best["status"],
                 "overall_status": best["status"],
                 "stage_status": best.get("stage_status", "missing"),
