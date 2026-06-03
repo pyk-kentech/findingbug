@@ -479,6 +479,7 @@ class StreamingEngine:
             self.metrics_path.parent.mkdir(parents=True, exist_ok=True)
             self.metrics_path.write_text("", encoding="utf-8")
         self.matches: list[TTPMatch] = []
+        self.last_new_matches: list[TTPMatch] = []
         self.match_by_id: dict[str, TTPMatch] = {}
         self.hsg_nodes: dict[str, HSGNode] = {}
         self.hsg_edges: list[HSGEdge] = []
@@ -1141,6 +1142,14 @@ class StreamingEngine:
                 self._matcher_profile_totals.get("rule_event_pairs_saved_by_prefilter", 0)
             ),
             "matcher_sigma_evaluations": int(self._matcher_profile_totals.get("sigma_evaluations", 0)),
+            "matcher_sigma_prefilter_rules": int(self._matcher_profile_totals.get("sigma_prefilter_rules", 0)),
+            "matcher_sigma_prefilter_skipped": int(self._matcher_profile_totals.get("sigma_prefilter_skipped", 0)),
+            "matcher_sigma_prefilter_skip_ratio": (
+                float(self._matcher_profile_totals.get("sigma_prefilter_skipped", 0))
+                / float(self._matcher_profile_totals.get("sigma_prefilter_rules", 0))
+            )
+            if self._matcher_profile_totals.get("sigma_prefilter_rules", 0)
+            else 0.0,
             "matcher_binding_attempts": int(self._matcher_profile_totals.get("binding_attempts", 0)),
             "matcher_prefilter_saved_ratio": (
                 float(self._matcher_profile_totals.get("rule_event_pairs_saved_by_prefilter", 0))
@@ -3537,6 +3546,7 @@ class StreamingEngine:
         node_info: dict[str, str],
         raw_matches: list[TTPMatch],
     ) -> None:
+        self.last_new_matches = []
         self.stats.raw_matches += len(raw_matches)
         online_state_changed = False
         noise_started = time.perf_counter()
@@ -3621,6 +3631,7 @@ class StreamingEngine:
                         active_add_started = time.perf_counter()
                         added_active_match = self._add_active_match_to_online_state(new_match, add_to_online_index=True)
                         self._online_add_active_match_time_seconds += time.perf_counter() - active_add_started
+                        self.last_new_matches.append(new_match)
                         if added_active_match:
                             event_changed_match_count += 1
                         self._match_store_time_seconds += time.perf_counter() - store_started
@@ -3680,11 +3691,13 @@ class StreamingEngine:
                 active_add_started = time.perf_counter()
                 added_active_match = self._add_active_match_to_online_state(new_match, add_to_online_index=True)
                 self._online_add_active_match_time_seconds += time.perf_counter() - active_add_started
+                self.last_new_matches.append(new_match)
                 if added_active_match:
                     event_changed_match_count += 1
             else:
                 if self.compact_summary_store:
                     self._record_summary_lite_campaign_match(new_match)
+                self.last_new_matches.append(new_match)
                 if self._should_store_compact_summary_match(new_match):
                     self.matches.append(new_match)
                     self.match_by_id[new_match.match_id] = new_match

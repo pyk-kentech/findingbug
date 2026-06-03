@@ -53,6 +53,7 @@ class Rule:
     tactic: str | None = None
     technique: str | None = None
     bypass_benign_filter: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -210,6 +211,14 @@ def _ensure_bool(name: str, value: Any, default: bool = False) -> bool:
     return value
 
 
+def _ensure_metadata(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise RuleValidationError("metadata must be a mapping")
+    return dict(value)
+
+
 def infer_rule_stage(rule: Rule) -> int:
     """Infer paper-stage index for a rule when explicit stage is absent."""
     if isinstance(rule.stage, int) and 1 <= rule.stage <= 7:
@@ -310,6 +319,7 @@ def _build_rule_from_yaml_item(item: dict[str, Any], idx: int) -> Rule:
         tactic=_ensure_optional_str("tactic", item.get("tactic")),
         technique=_ensure_optional_str("technique", item.get("technique")),
         bypass_benign_filter=_ensure_bool(f"rules[{idx}].bypass_benign_filter", item.get("bypass_benign_filter")),
+        metadata=_ensure_metadata(item.get("metadata")),
     )
 
 
@@ -358,6 +368,7 @@ def _build_rule_from_json_item(item: dict[str, Any], idx: int) -> Rule:
         tactic=_ensure_optional_str("tactic", item.get("tactic")),
         technique=_ensure_optional_str("technique", item.get("technique")),
         bypass_benign_filter=_ensure_bool(f"rules[{idx}].bypass_benign_filter", item.get("bypass_benign_filter")),
+        metadata=_ensure_metadata(item.get("metadata")),
     )
 
 
