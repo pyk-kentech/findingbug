@@ -4,6 +4,7 @@ import argparse
 import json
 import resource
 import sys
+from collections import Counter
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
@@ -274,6 +275,89 @@ def _online_index_counts(engine: StreamingEngine) -> dict[str, int]:
     }
 
 
+def _match_source(match: Any | None) -> str:
+    if match is None:
+        return "unknown"
+    metadata = getattr(match, "metadata", {}) or {}
+    if str(getattr(match, "rule_id", "")).startswith("MAGIC_") or metadata.get("source") == "magic" or metadata.get("synthetic") is True:
+        return "magic"
+    return "rule"
+
+
+def _match_descriptor(match_id: str, match_by_id: dict[str, Any], degree: int) -> dict[str, Any]:
+    match = match_by_id.get(match_id)
+    rule_id = str(getattr(match, "rule_id", "")) if match is not None else ""
+    metadata = getattr(match, "metadata", {}) if match is not None else {}
+    source = _match_source(match)
+    return {
+        "match_id": match_id,
+        "rule_id": rule_id,
+        "source": source,
+        "magic_family": _infer_magic_family(rule_id, metadata) if source == "magic" else None,
+        "degree": int(degree),
+    }
+
+
+def _top_degree_rows(counter: Counter[str], match_by_id: dict[str, Any], *, limit: int = 10) -> list[dict[str, Any]]:
+    return [
+        _match_descriptor(match_id, match_by_id, degree)
+        for match_id, degree in sorted(counter.items(), key=lambda item: (-int(item[1]), str(item[0])))[:limit]
+    ]
+
+
+def _hsg_edge_breakdown(engine: StreamingEngine) -> dict[str, Any]:
+    builder = engine.hsg_builder
+    match_by_id: dict[str, Any] = {}
+    match_by_id.update(getattr(engine, "match_by_id", {}) or {})
+    match_by_id.update(getattr(builder, "matches_by_id", {}) or {})
+    match_by_id.update(getattr(builder, "pending_matches_by_id", {}) or {})
+
+    relation_counts: Counter[str] = Counter()
+    source_pair_counts: Counter[str] = Counter()
+    out_degree: Counter[str] = Counter()
+    in_degree: Counter[str] = Counter()
+    for edge in getattr(builder, "edges", []) or []:
+        src = str(getattr(edge, "src", ""))
+        dst = str(getattr(edge, "dst", ""))
+        relation_counts[str(getattr(edge, "relation", "unknown") or "unknown")] += 1
+        source_pair = f"{_match_source(match_by_id.get(src))}_to_{_match_source(match_by_id.get(dst))}"
+        source_pair_counts[source_pair] += 1
+        if src:
+            out_degree[src] += 1
+        if dst:
+            in_degree[dst] += 1
+
+    return {
+        "hsg_edges_by_relation": dict(sorted(relation_counts.items())),
+        "hsg_edges_by_source_pair": dict(sorted(source_pair_counts.items())),
+        "top_out_degree_matches": _top_degree_rows(out_degree, match_by_id),
+        "top_in_degree_matches": _top_degree_rows(in_degree, match_by_id),
+    }
+
+
+def _top_online_index_ref_nodes(engine: StreamingEngine, *, limit: int = 10) -> list[dict[str, Any]]:
+    index = getattr(engine, "online_index", None)
+    if index is None:
+        return []
+    node_mappers = getattr(index, "_node_mapper", {}) or {}
+    version_nodes = getattr(engine.graph, "version_nodes", {}) or {}
+    rows: list[dict[str, Any]] = []
+    for node_id, mapper in node_mappers.items():
+        match_refs = len(getattr(mapper, "match_ids", set()) or set())
+        origin_refs = sum(len(origins) for origins in (getattr(mapper, "hops_by_match_origin", {}) or {}).values())
+        node_meta = version_nodes.get(node_id)
+        rows.append(
+            {
+                "node_id": str(node_id),
+                "entity_id": getattr(node_meta, "entity_id", None),
+                "match_refs": int(match_refs),
+                "origin_refs": int(origin_refs),
+                "total_refs": int(match_refs + origin_refs),
+            }
+        )
+    return sorted(rows, key=lambda row: (-int(row["total_refs"]), str(row["node_id"])))[:limit]
+
+
 def _memory_report_row(
     *,
     engine: StreamingEngine,
@@ -313,6 +397,8 @@ def _memory_report_row(
         "magic_matches": magic_matches,
     }
     row.update(_online_index_counts(engine))
+    row.update(_hsg_edge_breakdown(engine))
+    row["top_online_index_ref_nodes"] = _top_online_index_ref_nodes(engine)
     return row
 
 
