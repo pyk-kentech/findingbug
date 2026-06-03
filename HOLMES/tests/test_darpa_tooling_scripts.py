@@ -402,3 +402,52 @@ def test_tune_hyperparameters_script_writes_csv(tmp_path):
     assert (out_dir / "tuning_results.csv").exists()
     csv_lines = (out_dir / "tuning_results.csv").read_text(encoding="utf-8").splitlines()
     assert len(csv_lines) == 5
+
+
+def test_compare_holmes_gt_pdf_extracts_trace_sections_and_story_summary(tmp_path):
+    script = Path(__file__).resolve().parents[1] / "scripts" / "compare_holmes_gt_pdf.py"
+    module = _load_script_module(script, "compare_holmes_gt_pdf_test")
+
+    gt_text = """
+3.2 20180410 1000 TRACE – Firefox Backdoor w/ Drakon In-Memory
+Callback and follow-on browser compromise activity.
+
+3.12 20180412 1300 TRACE – Browser Extension w/ Drakon Dropper
+The attack failed and no callback was received.
+
+3.15 20180413 1200 TRACE – Pine Backdoor w/ Drakon Dropper
+Micro callback and portscan activity occurred.
+"""
+    sections = module._extract_trace_sections(gt_text)
+    assert "Firefox Backdoor" in sections["3.2"]
+    assert "attack failed" in sections["3.12"]
+    assert "portscan" in sections["3.15"]
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "summary.json").write_text(
+        json.dumps(
+            {
+                "magic_story_report": {
+                    "alerts": [
+                        {
+                            "story_class": "callback_only",
+                            "evidence": {"interpreted_stages": ["Establish Foothold"]},
+                        },
+                        {
+                            "story_class": "recon_centered",
+                            "evidence": {"interpreted_stages": ["Internal Recon"]},
+                        },
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rows = module._story_rows(run_dir)
+    summary = module._summarize_story_rows(rows)
+    assert summary["story_class_counts"]["callback_only"] == 1
+    assert summary["story_class_counts"]["recon_centered"] == 1
+    assert summary["interpreted_stage_counts"]["Establish Foothold"] == 1
+    assert summary["interpreted_stage_counts"]["Internal Recon"] == 1

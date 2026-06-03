@@ -3,6 +3,7 @@ use chrono::Utc;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::env;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -28,6 +29,43 @@ struct NativeEdge {
     src: u32,
     dst: u32,
     event_type: String,
+    edge_type: u8,
+}
+
+#[derive(Clone, Debug)]
+struct NativeGraphApplyResult {
+    flow_src_version: Option<String>,
+    flow_dst_version: Option<String>,
+    subject_node_id: Option<String>,
+    object_node_id: Option<String>,
+    created_version_nodes: Vec<(String, String, u32, bool)>,
+    created_edges: Vec<(String, String, String, String)>,
+    created_edge_count: usize,
+    collect_edges: bool,
+}
+
+impl Default for NativeGraphApplyResult {
+    fn default() -> Self {
+        Self {
+            flow_src_version: None,
+            flow_dst_version: None,
+            subject_node_id: None,
+            object_node_id: None,
+            created_version_nodes: Vec::new(),
+            created_edges: Vec::new(),
+            created_edge_count: 0,
+            collect_edges: true,
+        }
+    }
+}
+
+impl NativeGraphApplyResult {
+    fn compact() -> Self {
+        Self {
+            collect_edges: false,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -84,8 +122,15 @@ struct NativeGraphState {
     current_version_by_entity: HashMap<String, String>,
     version_counter_by_entity: HashMap<String, u32>,
     entity_versions: HashMap<String, Vec<String>>,
+    active_version_nodes: HashSet<String>,
     edges: Vec<NativeEdge>,
     adj_all: Vec<Vec<u32>>,
+    adj_data_flow: Vec<Vec<u32>>,
+    rev_adj_data_flow: Vec<Vec<u32>>,
+    adj_version_transition: Vec<Vec<u32>>,
+    rev_adj_version_transition: Vec<Vec<u32>>,
+    ancestors_by_node: Vec<HashSet<u32>>,
+    min_dist_from_ancestor: Vec<HashMap<u32, u32>>,
     entity_last_seen_ts_micros: HashMap<String, i64>,
     version_last_seen_ts_micros: HashMap<String, i64>,
 }
@@ -97,6 +142,12 @@ struct NativePrunePlan {
 }
 
 impl NativeGraphState {
+    fn use_on_demand_ancestor() -> bool {
+        env::var("HOLMES_NATIVE_GRAPH_ANCESTOR_MODE")
+            .map(|value| !matches!(value.trim().to_ascii_lowercase().as_str(), "eager" | "incremental"))
+            .unwrap_or(true)
+    }
+
     fn parse_ts_micros(value: Option<&str>) -> Option<i64> {
         let raw = value?.trim();
         if raw.is_empty() {
@@ -123,6 +174,24 @@ impl NativeGraphState {
         let needed_len = node_id as usize + 1;
         if self.adj_all.len() < needed_len {
             self.adj_all.resize_with(needed_len, Vec::new);
+        }
+        if self.adj_data_flow.len() < needed_len {
+            self.adj_data_flow.resize_with(needed_len, Vec::new);
+        }
+        if self.rev_adj_data_flow.len() < needed_len {
+            self.rev_adj_data_flow.resize_with(needed_len, Vec::new);
+        }
+        if self.adj_version_transition.len() < needed_len {
+            self.adj_version_transition.resize_with(needed_len, Vec::new);
+        }
+        if self.rev_adj_version_transition.len() < needed_len {
+            self.rev_adj_version_transition.resize_with(needed_len, Vec::new);
+        }
+        if self.ancestors_by_node.len() < needed_len {
+            self.ancestors_by_node.resize_with(needed_len, HashSet::new);
+        }
+        if self.min_dist_from_ancestor.len() < needed_len {
+            self.min_dist_from_ancestor.resize_with(needed_len, HashMap::new);
         }
     }
 
@@ -191,12 +260,15 @@ impl NativeGraphState {
             version: next_version,
             observed_ts_micros,
         });
+        self.active_version_nodes.insert(node_id.clone());
         self.entity_versions
             .entry(entity_id.to_string())
             .or_default()
             .push(node_id.clone());
         let interned = self.interner.intern(&node_id);
         self.ensure_node_slot(interned);
+        self.ancestors_by_node[interned as usize].insert(interned);
+        self.min_dist_from_ancestor[interned as usize].insert(interned, 0);
         if let Some(ts_micros) = observed_ts_micros {
             self.version_last_seen_ts_micros.insert(node_id.clone(), ts_micros);
             match self.entity_last_seen_ts_micros.get(entity_id).copied() {
@@ -210,6 +282,20 @@ impl NativeGraphState {
         node_id
     }
 
+    fn new_version_node_with_result(
+        &mut self,
+        entity_id: &str,
+        observed_ts_micros: Option<i64>,
+        result: &mut NativeGraphApplyResult,
+    ) -> String {
+        let node_id = self.new_version_node(entity_id, observed_ts_micros);
+        let version = self.version_counter_by_entity.get(entity_id).copied().unwrap_or(0);
+        result
+            .created_version_nodes
+            .push((node_id.clone(), entity_id.to_string(), version, observed_ts_micros.is_some()));
+        node_id
+    }
+
     fn ensure_entity(&mut self, entity_id: &str) -> String {
         if let Some(node_id) = self.current_version_by_entity.get(entity_id) {
             return node_id.clone();
@@ -220,17 +306,70 @@ impl NativeGraphState {
         node_id
     }
 
-    fn link_edge(&mut self, src_node_id: &str, dst_node_id: &str, event_type: &str) {
+    fn ensure_entity_with_result(&mut self, entity_id: &str, result: &mut NativeGraphApplyResult) -> String {
+        if let Some(node_id) = self.current_version_by_entity.get(entity_id) {
+            return node_id.clone();
+        }
+        let node_id = self.new_version_node_with_result(entity_id, None, result);
+        self.current_version_by_entity
+            .insert(entity_id.to_string(), node_id.clone());
+        node_id
+    }
+
+    fn edge_cost(edge_type: u8) -> u32 {
+        if edge_type == 0 { 1 } else { 0 }
+    }
+
+    fn push_unique(list: &mut Vec<u32>, value: u32) {
+        if !list.contains(&value) {
+            list.push(value);
+        }
+    }
+
+    fn link_edge(&mut self, src_node_id: &str, dst_node_id: &str, event_type: &str, edge_type: u8) {
         let src = self.interner.intern(src_node_id);
         let dst = self.interner.intern(dst_node_id);
         self.ensure_node_slot(src);
         self.ensure_node_slot(dst);
-        self.adj_all[src as usize].push(dst);
+        Self::push_unique(&mut self.adj_all[src as usize], dst);
+        if edge_type == 0 {
+            Self::push_unique(&mut self.adj_data_flow[src as usize], dst);
+            Self::push_unique(&mut self.rev_adj_data_flow[dst as usize], src);
+        } else {
+            Self::push_unique(&mut self.adj_version_transition[src as usize], dst);
+            Self::push_unique(&mut self.rev_adj_version_transition[dst as usize], src);
+        }
         self.edges.push(NativeEdge {
             src,
             dst,
             event_type: event_type.to_string(),
+            edge_type,
         });
+        if edge_type == 0 && !Self::use_on_demand_ancestor() {
+            self.propagate_ancestor_distance_delta(src, dst, edge_type);
+        }
+    }
+
+    fn link_edge_with_result(
+        &mut self,
+        src_node_id: &str,
+        dst_node_id: &str,
+        event_type: &str,
+        edge_type: &str,
+        relation: &str,
+        result: &mut NativeGraphApplyResult,
+    ) {
+        let native_edge_type = if edge_type == "version_transition" { 1 } else { 0 };
+        self.link_edge(src_node_id, dst_node_id, event_type, native_edge_type);
+        result.created_edge_count += 1;
+        if result.collect_edges {
+            result.created_edges.push((
+                src_node_id.to_string(),
+                dst_node_id.to_string(),
+                edge_type.to_string(),
+                relation.to_string(),
+            ));
+        }
     }
 
     fn bump_entity(&mut self, entity_id: &str, observed_ts_micros: Option<i64>) -> String {
@@ -238,7 +377,30 @@ impl NativeGraphState {
         let new_node = self.new_version_node(entity_id, observed_ts_micros);
         self.current_version_by_entity
             .insert(entity_id.to_string(), new_node.clone());
-        self.link_edge(&prev, &new_node, "version_transition");
+        self.inherit_zero_cost_ancestor_state(&prev, &new_node);
+        self.link_edge(&prev, &new_node, "version_transition", 1);
+        new_node
+    }
+
+    fn bump_entity_with_result(
+        &mut self,
+        entity_id: &str,
+        observed_ts_micros: Option<i64>,
+        result: &mut NativeGraphApplyResult,
+    ) -> String {
+        let prev = self.ensure_entity_with_result(entity_id, result);
+        let new_node = self.new_version_node_with_result(entity_id, observed_ts_micros, result);
+        self.current_version_by_entity
+            .insert(entity_id.to_string(), new_node.clone());
+        self.inherit_zero_cost_ancestor_state(&prev, &new_node);
+        self.link_edge_with_result(
+            &prev,
+            &new_node,
+            "version_transition",
+            "version_transition",
+            "prev_version",
+            result,
+        );
         new_node
     }
 
@@ -282,7 +444,77 @@ impl NativeGraphState {
                     .cloned()
                     .unwrap_or_else(|| self.ensure_entity(dst_entity))
             });
-        self.link_edge(&pre_src, &flow_dst, &event.event_type);
+        self.link_edge(&pre_src, &flow_dst, &event.event_type, 0);
+    }
+
+    fn apply_event_with_edge_collection(
+        &mut self,
+        event: &NativeEventPayload,
+        collect_edges: bool,
+    ) -> Option<NativeGraphApplyResult> {
+        if event.subject.is_none() || event.object.is_none() {
+            return None;
+        }
+        let (Some(src_entity), Some(dst_entity)) = self.flow_direction(event) else {
+            return None;
+        };
+        let mut result = if collect_edges {
+            NativeGraphApplyResult::default()
+        } else {
+            NativeGraphApplyResult::compact()
+        };
+
+        self.ensure_entity_with_result(src_entity, &mut result);
+        self.ensure_entity_with_result(dst_entity, &mut result);
+
+        let pre_src = self
+            .current_version_by_entity
+            .get(src_entity)
+            .cloned()
+            .unwrap_or_else(|| self.ensure_entity_with_result(src_entity, &mut result));
+        let observed_ts_micros = Self::parse_ts_micros(event.ts.as_deref());
+
+        let mut changed_entities = self.entities_requiring_new_version(event);
+        if !changed_entities.iter().any(|entity_id| entity_id == dst_entity) {
+            changed_entities.push(dst_entity.to_string());
+            changed_entities.sort();
+            changed_entities.dedup();
+        }
+
+        let mut post_by_entity: HashMap<String, String> = HashMap::new();
+        for entity_id in changed_entities {
+            let new_node = self.bump_entity_with_result(&entity_id, observed_ts_micros, &mut result);
+            post_by_entity.insert(entity_id, new_node);
+        }
+
+        let flow_dst = post_by_entity
+            .get(dst_entity)
+            .cloned()
+            .unwrap_or_else(|| {
+                self.current_version_by_entity
+                    .get(dst_entity)
+                    .cloned()
+                    .unwrap_or_else(|| self.ensure_entity_with_result(dst_entity, &mut result))
+            });
+        self.link_edge_with_result(&pre_src, &flow_dst, &event.event_type, "data_flow", "flow", &mut result);
+
+        result.flow_src_version = Some(pre_src);
+        result.flow_dst_version = Some(flow_dst);
+        if let Some(subject) = event.subject.as_deref() {
+            result.subject_node_id = self.current_version_by_entity.get(subject).cloned();
+        }
+        if let Some(object) = event.object.as_deref() {
+            result.object_node_id = self.current_version_by_entity.get(object).cloned();
+        }
+        Some(result)
+    }
+
+    fn apply_event(&mut self, event: &NativeEventPayload) -> Option<NativeGraphApplyResult> {
+        self.apply_event_with_edge_collection(event, true)
+    }
+
+    fn apply_event_compact(&mut self, event: &NativeEventPayload) -> Option<NativeGraphApplyResult> {
+        self.apply_event_with_edge_collection(event, false)
     }
 
     fn node_count(&self) -> usize {
@@ -295,6 +527,383 @@ impl NativeGraphState {
 
     fn current_version_node(&self, entity_id: &str) -> Option<String> {
         self.current_version_by_entity.get(entity_id).cloned()
+    }
+
+    fn inherit_zero_cost_ancestor_state(&mut self, src_node_id: &str, dst_node_id: &str) {
+        if Self::use_on_demand_ancestor() {
+            return;
+        }
+        let Some(src) = self.interner.ids_by_value.get(src_node_id).copied() else {
+            return;
+        };
+        let dst = self.interner.intern(dst_node_id);
+        self.ensure_node_slot(src);
+        self.ensure_node_slot(dst);
+        let mut inherited_anc = self
+            .ancestors_by_node
+            .get(src as usize)
+            .cloned()
+            .unwrap_or_default();
+        let mut inherited_dist = self
+            .min_dist_from_ancestor
+            .get(src as usize)
+            .cloned()
+            .unwrap_or_default();
+        inherited_anc.insert(dst);
+        inherited_dist.insert(dst, 0);
+        self.ancestors_by_node[dst as usize] = inherited_anc;
+        self.min_dist_from_ancestor[dst as usize] = inherited_dist;
+    }
+
+    fn propagate_ancestor_distance_delta(&mut self, src: u32, dst: u32, edge_type: u8) {
+        self.ensure_node_slot(src);
+        self.ensure_node_slot(dst);
+        let src_dist = self
+            .min_dist_from_ancestor
+            .get(src as usize)
+            .cloned()
+            .unwrap_or_default();
+        if src_dist.is_empty() {
+            return;
+        }
+        let edge_cost = Self::edge_cost(edge_type);
+        let mut queue: VecDeque<(u32, u32, HashMap<u32, u32>)> =
+            VecDeque::from([(dst, edge_cost, src_dist)]);
+        while let Some((cur_dst, cur_cost, delta)) = queue.pop_front() {
+            self.ensure_node_slot(cur_dst);
+            let mut changed_delta: HashMap<u32, u32> = HashMap::new();
+            for (anc, anc_to_src) in delta {
+                let cand = anc_to_src + cur_cost;
+                let prev = self.min_dist_from_ancestor[cur_dst as usize].get(&anc).copied();
+                if prev.map(|p| p <= cand).unwrap_or(false) {
+                    continue;
+                }
+                self.min_dist_from_ancestor[cur_dst as usize].insert(anc, cand);
+                self.ancestors_by_node[cur_dst as usize].insert(anc);
+                changed_delta.insert(anc, cand);
+            }
+            if changed_delta.is_empty() {
+                continue;
+            }
+            let mut next_edges: Vec<(u32, u8)> = Vec::new();
+            if let Some(nbrs) = self.adj_data_flow.get(cur_dst as usize) {
+                next_edges.extend(nbrs.iter().copied().map(|n| (n, 0)));
+            }
+            if let Some(nbrs) = self.adj_version_transition.get(cur_dst as usize) {
+                next_edges.extend(nbrs.iter().copied().map(|n| (n, 1)));
+            }
+            for (next, next_type) in next_edges {
+                queue.push_back((next, Self::edge_cost(next_type), changed_delta.clone()));
+            }
+        }
+    }
+
+    fn resolve_query_node_ids(&self, token: &str) -> Vec<u32> {
+        if let Some(node_id) = self.interner.ids_by_value.get(token).copied() {
+            if self.active_version_nodes.contains(token) {
+                return vec![node_id];
+            }
+        }
+        let Some(versions) = self.entity_versions.get(token) else {
+            return Vec::new();
+        };
+        versions
+            .iter()
+            .filter_map(|node_id| self.interner.ids_by_value.get(node_id).copied())
+            .collect()
+    }
+
+    fn shortest_path_len_on_demand(&self, src: &str, dst: &str) -> Option<u32> {
+        if src == dst {
+            return (self.entity_versions.contains_key(src) || self.active_version_nodes.contains(src)).then_some(0);
+        }
+        let starts = self.resolve_query_node_ids(src);
+        let targets = self.resolve_query_node_ids(dst);
+        if starts.is_empty() || targets.is_empty() {
+            return None;
+        }
+        let target_set: HashSet<u32> = targets.into_iter().collect();
+        let mut dist: Vec<Option<u32>> = vec![None; self.interner.values_by_id.len()];
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        for start in starts {
+            let idx = start as usize;
+            if idx >= dist.len() {
+                continue;
+            }
+            if dist[idx].is_none() {
+                dist[idx] = Some(0);
+                queue.push_back(start);
+            }
+        }
+
+        let mut best: Option<u32> = None;
+        while let Some(node) = queue.pop_front() {
+            let cur_dist = dist
+                .get(node as usize)
+                .and_then(|value| *value)
+                .unwrap_or(0);
+            if target_set.contains(&node) {
+                best = Some(best.map(|prev| prev.min(cur_dist)).unwrap_or(cur_dist));
+                continue;
+            }
+            if let Some(best_dist) = best {
+                if cur_dist >= best_dist {
+                    continue;
+                }
+            }
+            if let Some(nbrs) = self.adj_version_transition.get(node as usize) {
+                for next in nbrs {
+                    let next_idx = *next as usize;
+                    if next_idx >= dist.len() {
+                        continue;
+                    }
+                    let should_update = dist[next_idx].map(|prev| cur_dist < prev).unwrap_or(true);
+                    if should_update {
+                        dist[next_idx] = Some(cur_dist);
+                        queue.push_front(*next);
+                    }
+                }
+            }
+            if let Some(nbrs) = self.adj_data_flow.get(node as usize) {
+                for next in nbrs {
+                    let next_idx = *next as usize;
+                    if next_idx >= dist.len() {
+                        continue;
+                    }
+                    let next_dist = cur_dist + 1;
+                    let should_update = dist[next_idx].map(|prev| next_dist < prev).unwrap_or(true);
+                    if should_update {
+                        dist[next_idx] = Some(next_dist);
+                        queue.push_back(*next);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn ancestors_on_demand_from_nodes(&self, nodes: Vec<u32>) -> HashSet<u32> {
+        if nodes.is_empty() {
+            return HashSet::new();
+        }
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        for node in nodes {
+            if seen.insert(node) {
+                queue.push_back(node);
+            }
+        }
+        while let Some(node) = queue.pop_front() {
+            if let Some(preds) = self.rev_adj_version_transition.get(node as usize) {
+                for pred in preds {
+                    if seen.insert(*pred) {
+                        queue.push_back(*pred);
+                    }
+                }
+            }
+            if let Some(preds) = self.rev_adj_data_flow.get(node as usize) {
+                for pred in preds {
+                    if seen.insert(*pred) {
+                        queue.push_back(*pred);
+                    }
+                }
+            }
+        }
+        seen
+    }
+
+    fn common_ancestors_on_demand(&self, x: &str, y: &str) -> HashSet<u32> {
+        let x_nodes = self.resolve_query_node_ids(x);
+        let y_nodes = self.resolve_query_node_ids(y);
+        if x_nodes.is_empty() || y_nodes.is_empty() {
+            return HashSet::new();
+        }
+        let anc_x = self.ancestors_on_demand_from_nodes(x_nodes);
+        if anc_x.is_empty() {
+            return HashSet::new();
+        }
+        let anc_y = self.ancestors_on_demand_from_nodes(y_nodes);
+        if anc_y.is_empty() {
+            return HashSet::new();
+        }
+        if anc_x.len() <= anc_y.len() {
+            anc_x.intersection(&anc_y).copied().collect()
+        } else {
+            anc_y.intersection(&anc_x).copied().collect()
+        }
+    }
+
+    fn has_path(&self, src: &str, dst: &str) -> bool {
+        if Self::use_on_demand_ancestor() {
+            return self.shortest_path_len_on_demand(src, dst).is_some();
+        }
+        if src == dst {
+            return self.entity_versions.contains_key(src) || self.active_version_nodes.contains(src);
+        }
+        let src_nodes: HashSet<u32> = self.resolve_query_node_ids(src).into_iter().collect();
+        if src_nodes.is_empty() {
+            return false;
+        }
+        for dst_node in self.resolve_query_node_ids(dst) {
+            if let Some(ancestors) = self.ancestors_by_node.get(dst_node as usize) {
+                if !ancestors.is_disjoint(&src_nodes) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn shortest_path_len(&self, src: &str, dst: &str) -> Option<u32> {
+        if Self::use_on_demand_ancestor() {
+            return self.shortest_path_len_on_demand(src, dst);
+        }
+        if src == dst {
+            return (self.entity_versions.contains_key(src) || self.active_version_nodes.contains(src)).then_some(0);
+        }
+        let starts = self.resolve_query_node_ids(src);
+        let targets = self.resolve_query_node_ids(dst);
+        if starts.is_empty() || targets.is_empty() {
+            return None;
+        }
+        let mut best: Option<u32> = None;
+        for target in targets {
+            let Some(dist) = self.min_dist_from_ancestor.get(target as usize) else {
+                continue;
+            };
+            for start in &starts {
+                if let Some(d) = dist.get(start).copied() {
+                    best = Some(best.map(|b| b.min(d)).unwrap_or(d));
+                }
+            }
+        }
+        best
+    }
+
+    fn common_ancestors(&self, x: &str, y: &str) -> HashSet<u32> {
+        if Self::use_on_demand_ancestor() {
+            return self.common_ancestors_on_demand(x, y);
+        }
+        let x_nodes = self.resolve_query_node_ids(x);
+        let y_nodes = self.resolve_query_node_ids(y);
+        if x_nodes.is_empty() || y_nodes.is_empty() {
+            return HashSet::new();
+        }
+        let mut anc_x: HashSet<u32> = HashSet::new();
+        let mut anc_y: HashSet<u32> = HashSet::new();
+        for node in x_nodes {
+            if let Some(ancestors) = self.ancestors_by_node.get(node as usize) {
+                anc_x.extend(ancestors.iter().copied());
+            }
+        }
+        for node in y_nodes {
+            if let Some(ancestors) = self.ancestors_by_node.get(node as usize) {
+                anc_y.extend(ancestors.iter().copied());
+            }
+        }
+        anc_x.intersection(&anc_y).copied().collect()
+    }
+
+    fn ac_min_size(&self, x: &str, y: &str) -> Option<usize> {
+        let common = self.common_ancestors(x, y);
+        if common.is_empty() {
+            return None;
+        }
+        if !self.active_version_nodes.contains(x) && !self.active_version_nodes.contains(y) && !self.has_path(x, y) {
+            return None;
+        }
+        let mut result = common.clone();
+        for b in &common {
+            let ancestors = if Self::use_on_demand_ancestor() {
+                self.ancestors_on_demand_from_nodes(vec![*b])
+            } else {
+                self.ancestors_by_node
+                    .get(*b as usize)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            for ancestor in &ancestors {
+                if ancestor != b {
+                    result.remove(ancestor);
+                }
+            }
+        }
+        (!result.is_empty()).then_some(result.len())
+    }
+
+    fn path_factor(&self, src: &str, dst: &str) -> Option<f64> {
+        self.ac_min_size(src, dst).map(|v| v as f64)
+    }
+
+    fn dependency_strength(&self, src: &str, dst: &str) -> f64 {
+        match self.ac_min_size(src, dst) {
+            Some(size) if size > 0 => 1.0 / (size as f64),
+            _ => 0.0,
+        }
+    }
+
+    fn ancestor_stats(&self) -> (usize, usize, bool) {
+        let ancestor_entries = self.ancestors_by_node.iter().map(HashSet::len).sum();
+        let min_dist_entries = self.min_dist_from_ancestor.iter().map(HashMap::len).sum();
+        (ancestor_entries, min_dist_entries, Self::use_on_demand_ancestor())
+    }
+
+    fn rebuild_derived_graph_state(&mut self) {
+        self.adj_all.clear();
+        self.adj_data_flow.clear();
+        self.rev_adj_data_flow.clear();
+        self.adj_version_transition.clear();
+        self.rev_adj_version_transition.clear();
+        self.ancestors_by_node.clear();
+        self.min_dist_from_ancestor.clear();
+
+        let active_ids = self
+            .active_version_nodes
+            .iter()
+            .filter_map(|node_id| self.interner.ids_by_value.get(node_id).copied())
+            .collect::<Vec<_>>();
+        for node_id in active_ids {
+            self.ensure_node_slot(node_id);
+            self.ancestors_by_node[node_id as usize].insert(node_id);
+            self.min_dist_from_ancestor[node_id as usize].insert(node_id, 0);
+        }
+
+        let remaining_edges = self
+            .edges
+            .iter()
+            .map(|edge| (edge.src, edge.dst, edge.edge_type))
+            .collect::<Vec<_>>();
+        for (src, dst, edge_type) in remaining_edges {
+            self.ensure_node_slot(src);
+            self.ensure_node_slot(dst);
+            Self::push_unique(&mut self.adj_all[src as usize], dst);
+            if edge_type == 0 {
+                Self::push_unique(&mut self.adj_data_flow[src as usize], dst);
+                Self::push_unique(&mut self.rev_adj_data_flow[dst as usize], src);
+            } else {
+                Self::push_unique(&mut self.adj_version_transition[src as usize], dst);
+                Self::push_unique(&mut self.rev_adj_version_transition[dst as usize], src);
+            }
+        }
+        if Self::use_on_demand_ancestor() {
+            return;
+        }
+        let remaining_edges = self
+            .edges
+            .iter()
+            .map(|edge| (edge.src, edge.dst, edge.edge_type))
+            .collect::<Vec<_>>();
+        for (src, dst, edge_type) in remaining_edges {
+            if edge_type == 0 {
+                self.propagate_ancestor_distance_delta(src, dst, edge_type);
+            } else {
+                let src_node = self.interner.get(src).map(str::to_string);
+                let dst_node = self.interner.get(dst).map(str::to_string);
+                if let (Some(src_node), Some(dst_node)) = (src_node, dst_node) {
+                    self.inherit_zero_cost_ancestor_state(&src_node, &dst_node);
+                }
+            }
+        }
     }
 
     fn compute_prune_plan(
@@ -520,6 +1129,7 @@ impl NativeGraphState {
         self.version_nodes
             .retain(|meta| !removed_set.contains(meta.node_id.as_str()));
         for node_id in &plan.removed_version_nodes {
+            self.active_version_nodes.remove(node_id);
             self.version_last_seen_ts_micros.remove(node_id);
         }
 
@@ -565,17 +1175,7 @@ impl NativeGraphState {
             self.entity_versions.insert(entity_id, remaining_versions);
         }
 
-        self.adj_all.clear();
-        let remaining_edges = self
-            .edges
-            .iter()
-            .map(|edge| (edge.src, edge.dst))
-            .collect::<Vec<_>>();
-        for (src, dst) in remaining_edges {
-            self.ensure_node_slot(src);
-            self.ensure_node_slot(dst);
-            self.adj_all[src as usize].push(dst);
-        }
+        self.rebuild_derived_graph_state();
         plan
     }
 }
@@ -629,6 +1229,18 @@ fn payload_to_native_event(payload: &Bound<'_, PyDict>) -> NativeEventPayload {
             .and_then(|v| v.and_then(|x| x.extract::<bool>().ok()))
             .unwrap_or(false),
     }
+}
+
+fn graph_apply_result_to_py(py: Python<'_>, result: NativeGraphApplyResult) -> PyResult<PyObject> {
+    let out = PyDict::new_bound(py);
+    out.set_item("flow_src_version", result.flow_src_version)?;
+    out.set_item("flow_dst_version", result.flow_dst_version)?;
+    out.set_item("subject_node_id", result.subject_node_id)?;
+    out.set_item("object_node_id", result.object_node_id)?;
+    out.set_item("created_version_nodes", result.created_version_nodes)?;
+    out.set_item("created_edges", result.created_edges)?;
+    out.set_item("created_edge_count", result.created_edge_count)?;
+    Ok(out.into())
 }
 
 #[derive(Default)]
@@ -1070,6 +1682,42 @@ impl NativeBatchEngine {
         Ok(())
     }
 
+    fn apply_graph_payloads(&mut self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<Vec<PyObject>> {
+        let py_list = batch
+            .downcast::<PyList>()
+            .map_err(|_| PyRuntimeError::new_err("apply_graph_payloads expects a list of event payload dicts"))?;
+        let mut out: Vec<PyObject> = Vec::with_capacity(py_list.len());
+        for item in py_list.iter() {
+            let py_dict = item
+                .downcast::<PyDict>()
+                .map_err(|_| PyRuntimeError::new_err("event payload must be a dict"))?;
+            let event = payload_to_native_event(py_dict);
+            match self.graph.apply_event(&event) {
+                Some(result) => out.push(graph_apply_result_to_py(py, result)?),
+                None => out.push(py.None()),
+            }
+        }
+        Ok(out)
+    }
+
+    fn apply_graph_payloads_compact(&mut self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<Vec<PyObject>> {
+        let py_list = batch
+            .downcast::<PyList>()
+            .map_err(|_| PyRuntimeError::new_err("apply_graph_payloads_compact expects a list of event payload dicts"))?;
+        let mut out: Vec<PyObject> = Vec::with_capacity(py_list.len());
+        for item in py_list.iter() {
+            let py_dict = item
+                .downcast::<PyDict>()
+                .map_err(|_| PyRuntimeError::new_err("event payload must be a dict"))?;
+            let event = payload_to_native_event(py_dict);
+            match self.graph.apply_event_compact(&event) {
+                Some(result) => out.push(graph_apply_result_to_py(py, result)?),
+                None => out.push(py.None()),
+            }
+        }
+        Ok(out)
+    }
+
     fn flush(&mut self) {
         self.online_index.flush_pending_edges();
     }
@@ -1084,6 +1732,37 @@ impl NativeBatchEngine {
 
     fn graph_current_version_node(&self, entity_id: &str) -> Option<String> {
         self.graph.current_version_node(entity_id)
+    }
+
+    fn graph_has_path(&self, src: &str, dst: &str) -> bool {
+        self.graph.has_path(src, dst)
+    }
+
+    fn graph_shortest_path_len(&self, src: &str, dst: &str) -> Option<u32> {
+        self.graph.shortest_path_len(src, dst)
+    }
+
+    fn graph_ac_min_size(&self, src: &str, dst: &str) -> Option<usize> {
+        self.graph.ac_min_size(src, dst)
+    }
+
+    fn graph_path_factor(&self, src: &str, dst: &str) -> Option<f64> {
+        self.graph.path_factor(src, dst)
+    }
+
+    fn graph_dependency_strength(&self, src: &str, dst: &str) -> f64 {
+        self.graph.dependency_strength(src, dst)
+    }
+
+    fn graph_path_factors(&self, pairs: Vec<(String, String)>) -> Vec<Option<f64>> {
+        pairs
+            .iter()
+            .map(|(src, dst)| self.graph.path_factor(src, dst))
+            .collect()
+    }
+
+    fn graph_ancestor_stats(&self) -> (usize, usize, bool) {
+        self.graph.ancestor_stats()
     }
 
     fn graph_prune_preview(

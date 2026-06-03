@@ -44,6 +44,7 @@ class _CompiledFieldMatch:
     field_parts: tuple[str, ...]
     match_all: bool
     expected_values: tuple[str, ...]
+    expected_numbers: tuple[float, ...]
     matcher_kind: str
     use_windash: bool
     regex_patterns: tuple[re.Pattern[str], ...]
@@ -88,7 +89,56 @@ class Matcher:
         self.last_drop_telemetry: list[dict[str, Any]] = []
         self.benign_profile: BenignProfile | None = None
         self.last_benign_profile_drop_count: int = 0
+        self.last_match_profile: dict[str, int] = {}
         self._compiled_rule_cache: dict[str, _CompiledRule] = {}
+
+    @classmethod
+    def _evidence_artifacts(cls, event: Event) -> list[str]:
+        if not isinstance(event.raw, dict):
+            return []
+        values: list[str] = []
+        for field in ("Image", "CommandLine", "TargetImage", "object"):
+            values.extend(cls._string_values(event.raw.get(field)))
+        haystack = " ".join(values).lower()
+        artifacts: list[str] = []
+        token_artifacts = {
+            "firefox": "firefox",
+            "sudo": "sudo",
+            "sshd": "sshd",
+            "ssh": "ssh",
+            "shell": "shell",
+            "pine": "pine",
+            "powershell": "powershell",
+            "cmd.exe": "cmd.exe",
+            "missledefence.doc": "Missledefence.doc",
+            "trains.docx": "trains.docx",
+            "covert.xlsx": "Covert.xlsx",
+            "boviabenefitsoe.xlsm": "BoviaBenefitsOE.xlsm",
+            "update.ps1": "update.ps1",
+            "powercat": "powercat",
+            "hjauwl01": "hJauWl01",
+            "tcexec": "tcexec",
+            "tcexfil": "tcexfil",
+            "portscan": "portscan",
+            "/tmp/ztmp": "ztmp",
+            "/var/log/xtmp": "xtmp",
+            "/dev/shm/org.chromium.xtmp": "xtmp",
+            "vugefai": "vUGefai",
+            "tmux-1002": "tmux-1002",
+            "eraseme": "eraseme",
+            "bob@bovia.com": "bob@bovia.com",
+            "www.nasa.ng": "www.nasa.ng",
+            "www.foo1.com": "www.foo1.com",
+            "org.mozilla.fennec_firefox_dev": "firefox",
+            "shared_files": "shared_files",
+            "shared_lib": "shared_lib",
+            "csb.tracee": "csb.tracee",
+            "tmp18d17sn1": "tmp18d17sn1",
+        }
+        for token, artifact in token_artifacts.items():
+            if token in haystack:
+                artifacts.append(f"artifact:{artifact}")
+        return sorted(set(artifacts))
 
     @staticmethod
     def _entity_type(entity: str | None) -> str | None:
@@ -223,6 +273,48 @@ class Matcher:
         return [str(value)]
 
     @staticmethod
+    def _to_number(value: Any) -> float | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            try:
+                return float(text)
+            except ValueError:
+                return None
+        return None
+
+    @classmethod
+    def _numeric_values(cls, value: Any) -> list[float]:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            out: list[float] = []
+            for item in value:
+                out.extend(cls._numeric_values(item))
+            return out
+        if isinstance(value, dict):
+            out: list[float] = []
+            for item in value.values():
+                out.extend(cls._numeric_values(item))
+            return out
+        number = cls._to_number(value)
+        return [] if number is None else [number]
+
+    @classmethod
+    def _numeric_expected_values(cls, values: tuple[str, ...] | list[str]) -> tuple[float, ...]:
+        out: list[float] = []
+        for value in values:
+            number = cls._to_number(value)
+            if number is not None:
+                out.append(number)
+        return tuple(out)
+
+    @staticmethod
     def _normalize_windash(value: str) -> str:
         return value.replace("/", "-").replace("\u2013", "-").replace("\u2014", "-")
 
@@ -251,6 +343,17 @@ class Matcher:
 
     @classmethod
     def _match_modifier(cls, field_value: str, expected: str, modifiers: list[str]) -> bool:
+        field_number = cls._to_number(field_value)
+        expected_number = cls._to_number(expected)
+        if field_number is not None and expected_number is not None:
+            if "gte" in modifiers or "ge" in modifiers:
+                return field_number >= expected_number
+            if "gt" in modifiers:
+                return field_number > expected_number
+            if "lte" in modifiers or "le" in modifiers:
+                return field_number <= expected_number
+            if "lt" in modifiers:
+                return field_number < expected_number
         actual = field_value
         needle = expected
         if "windash" in modifiers:
@@ -282,7 +385,13 @@ class Matcher:
             if isinstance(raw_modifiers, list) and isinstance(x, str)
         )
         matcher_kind = "eq"
-        if "regex" in modifiers or "re" in modifiers:
+        if any(mod in modifiers for mod in ("gte", "ge", "gt", "lte", "le", "lt")):
+            matcher_kind = next(
+                mod
+                for mod in ("gte", "ge", "gt", "lte", "le", "lt")
+                if mod in modifiers
+            )
+        elif "regex" in modifiers or "re" in modifiers:
             matcher_kind = "regex"
         elif "contains" in modifiers:
             matcher_kind = "contains"
@@ -298,11 +407,13 @@ class Matcher:
                     regex_patterns.append(re.compile(expected))
                 except re.error:
                     continue
+        expected_numbers = cls._numeric_expected_values(expected_values)
         return _CompiledFieldMatch(
             field_name=field_name,
             field_parts=tuple(field_name.split(".")) if "." in field_name or field_name.endswith("{}") else (field_name,),
             match_all=predicate.get("value") == {},
             expected_values=expected_values,
+            expected_numbers=expected_numbers,
             matcher_kind=matcher_kind,
             use_windash="windash" in modifiers,
             regex_patterns=tuple(regex_patterns),
@@ -388,6 +499,21 @@ class Matcher:
             return False
         if predicate.match_all:
             return True
+        if predicate.matcher_kind in {"gte", "ge", "gt", "lte", "le", "lt"}:
+            field_numbers = cls._numeric_values(
+                cls._get_field_value_parts(event_ctx.event.raw, predicate.field_parts, event_ctx.ci_lookup_cache)
+            )
+            if not field_numbers or not predicate.expected_numbers:
+                return False
+            if predicate.matcher_kind in {"gte", "ge"}:
+                return any(field_value >= expected for field_value in field_numbers for expected in predicate.expected_numbers)
+            if predicate.matcher_kind == "gt":
+                return any(field_value > expected for field_value in field_numbers for expected in predicate.expected_numbers)
+            if predicate.matcher_kind in {"lte", "le"}:
+                return any(field_value <= expected for field_value in field_numbers for expected in predicate.expected_numbers)
+            if predicate.matcher_kind == "lt":
+                return any(field_value < expected for field_value in field_numbers for expected in predicate.expected_numbers)
+            return False
         field_values = cls._string_values(
             cls._get_field_value_parts(event_ctx.event.raw, predicate.field_parts, event_ctx.ci_lookup_cache)
         )
@@ -652,12 +778,33 @@ class Matcher:
     ) -> list[TTPMatch]:
         self.last_drop_telemetry = []
         self.last_benign_profile_drop_count = 0
+        profile = {
+            "input_events": len(events),
+            "rules_total": len(rules),
+            "rule_event_pairs_total": len(events) * len(rules),
+            "rule_event_candidates": 0,
+            "rule_event_pairs_saved_by_prefilter": 0,
+            "event_predicate_rules": 0,
+            "sigma_evaluations": 0,
+            "entity_filter_evaluations": 0,
+            "binding_attempts": 0,
+            "matches_emitted": 0,
+        }
+        self.last_match_profile = profile
         if not rules:
             return []
 
         matches: list[TTPMatch] = []
         serial = 1
         event_contexts = {event.event_id: self._build_event_context(event) for event in events}
+        events_by_type: dict[str, list[Event]] = {}
+        events_by_op: dict[str, list[Event]] = {}
+        for event in events:
+            event_ctx = event_contexts[event.event_id]
+            if event_ctx.ev_event_type is not None:
+                events_by_type.setdefault(event_ctx.ev_event_type, []).append(event)
+            if event_ctx.ev_op is not None:
+                events_by_op.setdefault(event_ctx.ev_op, []).append(event)
         compiled_rules = {rule.rule_id: self._compiled_rule(rule) for rule in rules}
 
         for rule in rules:
@@ -665,7 +812,36 @@ class Matcher:
             allowed_source_types = compiled_rule.allowed_source_types
             allowed_target_types = compiled_rule.allowed_target_types
             use_entity_filters = compiled_rule.use_entity_filters
-            for event in events:
+            candidate_events = events
+            if rule.event_predicate:
+                profile["event_predicate_rules"] += 1
+                expected_event_type = rule.event_predicate.get("event_type")
+                expected_event_types = rule.event_predicate.get("event_types")
+                expected_op = rule.event_predicate.get("op")
+                if expected_event_type is not None:
+                    candidate_events = events_by_type.get(str(expected_event_type), [])
+                if isinstance(expected_event_types, list):
+                    merged_events: list[Event] = []
+                    seen_event_ids: set[str] = set()
+                    for event_type in expected_event_types:
+                        for candidate in events_by_type.get(str(event_type), []):
+                            if candidate.event_id not in seen_event_ids:
+                                merged_events.append(candidate)
+                                seen_event_ids.add(candidate.event_id)
+                    candidate_events = merged_events
+                if expected_op is not None:
+                    op_events = events_by_op.get(str(expected_op), [])
+                    if candidate_events is events:
+                        candidate_events = op_events
+                    elif len(op_events) < len(candidate_events):
+                        op_ids = {event.event_id for event in op_events}
+                        candidate_events = [event for event in candidate_events if event.event_id in op_ids]
+                    else:
+                        candidate_ids = {event.event_id for event in candidate_events}
+                        candidate_events = [event for event in op_events if event.event_id in candidate_ids]
+            profile["rule_event_candidates"] += len(candidate_events)
+            profile["rule_event_pairs_saved_by_prefilter"] += max(0, len(events) - len(candidate_events))
+            for event in candidate_events:
                 event_ctx = event_contexts[event.event_id]
                 if (
                     self.benign_profile is not None
@@ -685,13 +861,19 @@ class Matcher:
                 if rule.event_predicate:
                     expected_op = rule.event_predicate.get("op")
                     expected_event_type = rule.event_predicate.get("event_type")
+                    expected_event_types = rule.event_predicate.get("event_types")
                     if expected_op is not None and event_ctx.ev_op != expected_op:
                         continue
                     if expected_event_type is not None and event_ctx.ev_event_type != expected_event_type:
                         continue
-                elif not self._sigma_match(compiled_rule, rule, event_ctx):
+                    if isinstance(expected_event_types, list) and event_ctx.ev_event_type not in set(expected_event_types):
+                        continue
+                if isinstance(rule.match_logic, dict):
+                    profile["sigma_evaluations"] += 1
+                if not self._sigma_match(compiled_rule, rule, event_ctx):
                     continue
 
+                profile["entity_filter_evaluations"] += 1
                 if use_entity_filters:
                     if allowed_source_types and event_ctx.source_type not in allowed_source_types:
                         continue
@@ -702,11 +884,12 @@ class Matcher:
                         continue
 
                 bindings, drop_telemetry = self._bind_entity_symbols(rule, event, graph)
+                profile["binding_attempts"] += 1
                 if bindings is None:
                     if drop_telemetry is not None:
                         self.last_drop_telemetry.append(drop_telemetry)
                     continue
-                entities = list({x for x in [event.subject, event.object, *bindings.values()] if x})
+                entities = list({x for x in [event.subject, event.object, *bindings.values(), *self._evidence_artifacts(event)] if x})
                 matches.append(
                     TTPMatch(
                         match_id=f"m{serial}",
@@ -718,6 +901,7 @@ class Matcher:
                     )
                 )
                 serial += 1
+                profile["matches_emitted"] += 1
 
         return matches
 

@@ -22,6 +22,79 @@ python -m engine.cli.run_pipeline \
   --out out
 ```
 
+## MAGIC Operational Baseline
+
+현재 MAGIC 운영 baseline은 `operational_focus`다.
+
+- runbook:
+  - [docs/magic_operational_baseline_v3.md](/home/yoonkeun/SIGMA/HOLMES/docs/magic_operational_baseline_v3.md:1)
+- phase 2 plan:
+  - [docs/magic_phase2_embedding_plan.md](/home/yoonkeun/SIGMA/HOLMES/docs/magic_phase2_embedding_plan.md:1)
+  - [docs/magic_exfil_family_design.md](/home/yoonkeun/SIGMA/HOLMES/docs/magic_exfil_family_design.md:1)
+
+기본 실행:
+
+```bash
+/home/yoonkeun/SIGMA/HOLMES/scripts/run_magic_operational_focus_v2.sh
+```
+
+현재 full 5M 기준으로는 `operational_focus`가 기본 baseline이고,
+`phase2 hybrid`는 연구용 비교 경로다.
+
+현재 공식 산출물은 아래 4개다.
+- `summary.json`
+- `magic_family_report.json`
+- `story_report.json`
+- `gt_comparison.json`
+
+`phase2 hybrid`의 `network/exfil` 연구 경로는 메인 alert 대신
+`aux_alerts.jsonl`로 exfil 전용 보조 alert를 export한다.
+
+현재 상태 요약:
+- `MAGIC 1차 이식`: 완료
+- `operational_focus` full 운영: 완료
+- `phase2 exfil full 운영화`: 미완
+- GT 정합성 개선은 `story_report.json` / `gt_comparison.json` 기준으로 본다
+
+## MAGIC Phase 2 Hybrid
+
+현재 `phase2 hybrid` 기준 실행 경로는 아래다.
+이 스크립트는 `연구 전용`이며 운영 baseline이 아니다.
+
+```bash
+/home/yoonkeun/SIGMA/HOLMES/scripts/run_magic_phase2_hybrid.sh
+```
+
+이 기준안은 아래 설정을 포함한다.
+
+- `HOLMES_MAGIC_MODE=phase2_embedding`
+- `HOLMES_MAGIC_PHASE2_INCLUDE_FAMILIES='network,exfil'`
+- `HOLMES_MAGIC_PHASE2_BYPASS_FAMILIES='network,exfil'`
+- `HOLMES_MAGIC_DEDUP_MODE_BY_FAMILY='network=object_only,credential=object_only,exfil=object_only'`
+
+`exfil` family 코드 경로도 포함돼 있다. 다만 실제 `500k/5M` 효과를 보려면 seed bank, phase2 corpus, model을 `exfil` 포함 상태로 다시 생성해야 한다.
+현재 `5M full TRACE`에서는 안정성과 재현성이 부족하므로 운영 기본 경로로 쓰지 않는다.
+
+full run이 끝나면 exfil 보조 alert는 이 파일에서 확인한다.
+
+```bash
+ls /home/yoonkeun/SIGMA/HOLMES/tmp/magic_phase2_network_exfil_aux_5m_eval/aux_alerts.jsonl
+```
+
+summary 안에는 아래 키로 같이 들어간다.
+
+- `magic_aux_alerts.count`
+- `magic_aux_alerts.families`
+- `magic_aux_alerts.path`
+
+운영 baseline 결과를 GT PDF 기준으로 다시 읽으려면:
+
+```bash
+python /home/yoonkeun/SIGMA/HOLMES/scripts/compare_holmes_gt_pdf.py \
+  --run-dir /home/yoonkeun/SIGMA/HOLMES/tmp/magic_operational_focus_5m_stagefix1 \
+  --gt-pdf '/home/yoonkeun/datasets/Engagement3/ground truth/TC_Ground_Truth_Report_E3_Update.pdf'
+```
+
 ## Rust Native Skeleton
 
 A separate PyO3 skeleton is available under `native-rust/`.

@@ -102,6 +102,16 @@ class PrivilegeTracker:
     def on_graph_event(self, event: Event, node_info: dict[str, str] | None) -> None:
         if not node_info or not event.subject:
             return
+        raw = event.raw if isinstance(event.raw, dict) else {}
+        cdr = raw.get("cdr") if isinstance(raw.get("cdr"), dict) else {}
+        privilege = cdr.get("privilege") if isinstance(cdr.get("privilege"), dict) else {}
+        if (
+            not self.state.integrity_by_entity
+            and not self.state.root_euid_entities
+            and not privilege
+            and raw.get("euid") is None
+        ):
+            return
         subject_node = node_info.get("subject_node_id")
         object_node = node_info.get("object_node_id")
         existing_integrity = self.integrity_level(event.subject)
@@ -116,9 +126,6 @@ class PrivilegeTracker:
         if event.object and self.has_root_euid(event.object):
             self.mark_entity_root_euid(event.object, object_node)
 
-        raw = event.raw if isinstance(event.raw, dict) else {}
-        cdr = raw.get("cdr") if isinstance(raw.get("cdr"), dict) else {}
-        privilege = cdr.get("privilege") if isinstance(cdr.get("privilege"), dict) else {}
         integrity = self._parse_integrity(privilege.get("integrity_level"))
         if integrity is not None:
             self.mark_entity_integrity(event.subject, integrity, subject_node)

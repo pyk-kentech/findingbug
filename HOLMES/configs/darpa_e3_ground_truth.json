@@ -14,6 +14,90 @@
       ]
     },
     {
+      "scenario_id": "trace_e3_20180410_firefox_backdoor",
+      "description": "TRACE 2018-04-10 1000 Firefox Backdoor with Drakon in-memory and follow-on disk payload. Source: TC_Ground_Truth_Report_E3_Update.pdf section 3.2.",
+      "dataset": "trace_e3_attack_day1",
+      "stages": [
+        "Initial Compromise",
+        "Establish Foothold"
+      ],
+      "contains_entities": [
+        "firefox",
+        "61.130.69.232"
+      ],
+      "unobservable_entities": [
+        "www.allstate.com",
+        "drakon",
+        "loaderDrakon",
+        "libdrakon",
+        "145.199.103.57",
+        "2.233.33.52",
+        "2.233.33.53",
+        "180.156.107.146",
+        "5.214.163.155",
+        "/home/admin/cache",
+        "/var/log/xtmp"
+      ]
+    },
+    {
+      "scenario_id": "trace_e3_20180413_pine_drakon_dropper",
+      "description": "TRACE 2018-04-13 1200 Pine Backdoor with Drakon Dropper, micro callback, and attempted port scan. Source: TC_Ground_Truth_Report_E3_Update.pdf section 3.15.",
+      "dataset": "trace_e3_attack_day1",
+      "stages": [
+        "Initial Compromise",
+        "Establish Foothold",
+        "Internal Recon"
+      ],
+      "contains_entities": [
+        "ztmp",
+        "portscan",
+        "61.130.69.232",
+        "146.153.68.151",
+        "162.66.239.75"
+      ],
+      "unobservable_entities": [
+        "www.allstate.com",
+        "drakon",
+        "loaderDrakon",
+        "libdrakon",
+        "netrecon",
+        "145.199.103.57",
+        "2.233.33.52",
+        "2.233.33.53",
+        "180.156.107.146",
+        "5.214.163.155",
+        "45.26.25.240",
+        "161.116.88.72",
+        "104.228.117.212",
+        "17.146.0.252",
+        "149.52.198.23",
+        "micro"
+      ]
+    },
+    {
+      "scenario_id": "trace_e3_20180413_executable_attachment",
+      "description": "TRACE 2018-04-13 1400 phishing e-mail executable attachment against pine, micro callback, portscan, and tcexfil write. Source: TC_Ground_Truth_Report_E3_Update.pdf section 4.9.",
+      "dataset": "trace_e3_attack_day1",
+      "stages": [
+        "Initial Compromise",
+        "Establish Foothold",
+        "Internal Recon",
+        "Exfiltration"
+      ],
+      "contains_entities": [
+        "pine",
+        "tcexec",
+        "tcexfil",
+        "portscan",
+        "162.66.239.75",
+        "103.12.253.24"
+      ],
+      "unobservable_entities": [
+        "207.103.191.4",
+        "micro"
+      ]
+    },
+    {
       "scenario_id": "theia_e3_20180410_firefox_backdoor",
       "description": "THEIA 2018-04-10 1400 Firefox Backdoor with Drakon in-memory, shell establishment, sudo/use of elevated context, and follow-on exfil/C2.",
       "dataset": "theia_e3_attack_day1",
@@ -27,10 +111,155 @@
         "firefox",
         "sudo",
         "ssh",
+        "shell"
+      ],
+      "unobservable_entities": [
         "drakon",
-        "shell",
         "gatech",
         "allstate"
+      ]
+    },
+    {
+      "scenario_id": "cadets_e3_observed_staged_payloads_and_callbacks",
+      "description": "CADETS E3 full-audit observed campaign evidence from the TC E3 ground-truth report, constrained to tokens present in the available canonical audit log.",
+      "dataset": "cadets_e3_full",
+      "stages": [
+        "Initial Compromise",
+        "Establish Foothold"
+      ],
+      "contains_entities": [
+        "vUGefai",
+        "eraseme",
+        "tmux-1002",
+        "62.83.155.175",
+        "53.158.101.118",
+        "192.113.144.28"
+      ],
+      "unobservable_entities": [
+        "drakon",
+        "loaderDrakon",
+        "libdrakon",
+        "/var/log/devc",
+        "61.167.39.128",
+        "139.123.0.113",
+        "154.143.113.18"
+      ]
+    },
+    {
+      "scenario_id": "clearscope_e3_20180406_phishing_link",
+      "description": "ClearScope 2018-04-06 phishing e-mail link where Bob clicked www.nasa.ng and submitted credentials to www.foo1.com. Source: TC_Ground_Truth_Report_E3_Update.pdf section 4.2.",
+      "dataset": "clearscope_e3_full",
+      "stages": [
+        "Initial Compromise"
+      ],
+      "contains_entities": [
+        "bob@bovia.com"
+      ],
+      "unobservable_entities": [
+        "www.nasa.ng",
+        "www.foo1.com",
+        "208.75.117.3",
+        "208.75.117.2",
+        "62.83.155.175"
+      ]
+    },
+    {
+      "scenario_id": "clearscope_e3_20180411_20180412_firefox_drakon",
+      "description": "ClearScope 2018-04-11/12 Firefox Android exploit with Drakon implant attempts, elevated shared_files/shared_lib process, callback, and failed module loading/injection. Source: TC_Ground_Truth_Report_E3_Update.pdf sections 3.6 and 3.7.",
+      "dataset": "clearscope_e3_full",
+      "stages": [
+        "Initial Compromise"
+      ],
+      "contains_entities": [
+        "firefox"
+      ],
+      "unobservable_entities": [
+        "www.mit.gov.jo",
+        "shared_files",
+        "shared_lib",
+        "140.57.183.17",
+        "166.199.230.185",
+        "drakon",
+        "loaderDrakon",
+        "libdrakon",
+        "netrecon",
+        "153.178.46.202",
+        "111.82.111.27",
+        "188.167.106.122",
+        "193.72.18.131",
+        "csb.tracee.27331.27355",
+        "tmp18d17sn1"
+      ]
+    },
+    {
+      "scenario_id": "fivedirections_e3_20180411_firefox_backdoor",
+      "description": "FiveDirections 2018-04-11 1000 Firefox Backdoor with Drakon in-memory, C2, netrecon, and document exfiltration. Source: TC_Ground_Truth_Report_E3_Update.pdf section 3.4.",
+      "dataset": "fivedirections_e3_full",
+      "stages": [
+        "Initial Compromise",
+        "Establish Foothold",
+        "Internal Recon",
+        "Exfiltration"
+      ],
+      "contains_entities": [
+        "Missledefence.doc",
+        "trains.docx"
+      ],
+      "unobservable_entities": [
+        "firefox",
+        "www.cnpc.com.cn",
+        "drakon",
+        "netrecon",
+        "179.252.65.246",
+        "16.54.116.146",
+        "156.78.147.114",
+        "193.189.212.26",
+        "27.56.56.211",
+        "Covert.xlsx",
+        "hosts"
+      ]
+    },
+    {
+      "scenario_id": "fivedirections_e3_20180412_browser_extension_drakon_dropper",
+      "description": "FiveDirections 2018-04-12 1100 browser extension attack that failed to run Drakon from disk and left the dropped executable. Source: TC_Ground_Truth_Report_E3_Update.pdf section 3.10.",
+      "dataset": "fivedirections_e3_full",
+      "stages": [
+        "Initial Compromise",
+        "Establish Foothold"
+      ],
+      "contains_entities": [
+        "hJauWl01"
+      ],
+      "unobservable_entities": [
+        "firefox",
+        "www.allstate.com",
+        "drakon",
+        "loaderdrakon",
+        "132.85.63.248",
+        "135.84.161.202",
+        "221.205.132.182"
+      ]
+    },
+    {
+      "scenario_id": "fivedirections_e3_20180409_excel_macro_phishing",
+      "description": "FiveDirections 2018-04-09 1500 phishing e-mail with Excel macro, PowerShell update.ps1 download, and powercat command shell. Source: TC_Ground_Truth_Report_E3_Update.pdf section 4.4.",
+      "dataset": "fivedirections_e3_full",
+      "stages": [
+        "Initial Compromise",
+        "Establish Foothold",
+        "Internal Recon"
+      ],
+      "contains_entities": [
+        "powershell"
+      ],
+      "unobservable_entities": [
+        "BoviaBenefitsOE.xlsm",
+        "update.ps1",
+        "powercat",
+        "cmd.exe",
+        "208.75.117.5",
+        "208.75.117.6",
+        "hosts"
       ]
     }
   ]

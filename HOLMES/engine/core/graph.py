@@ -71,17 +71,13 @@ class Edge:
 
 
 @dataclass(slots=True)
-class ProvenanceEdgeRecord:
-    event_id: str
-    event_type: str
-    ts: str | None
-
-
-@dataclass(slots=True)
 class RuntimeEdge:
     edge_id: int
     src: str
     dst: str
+    event_id: str
+    event_type: str
+    ts: str | None
     edge_type: EdgeType = EdgeType.DATA_FLOW
     relation: str = "flow"
 
@@ -132,8 +128,14 @@ class ProvenanceGraph:
         self.rev_adj_data_flow: dict[str, set[str]] = defaultdict(set)
         self.adj_version_transition: dict[str, set[str]] = defaultdict(set)
         self.rev_adj_version_transition: dict[str, set[str]] = defaultdict(set)
+        self._store_runtime_edges = os.getenv("HOLMES_STORE_RUNTIME_EDGES", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
         self.runtime_edges: list[RuntimeEdge] = []
-        self._provenance_edge_records: list[ProvenanceEdgeRecord] = []
+        self._runtime_edge_count = 0
         self._edges_view = ProvenanceEdgeView(self)
         self.version_nodes: dict[str, VersionedNode] = {}
         self.entity_versions: dict[str, list[str]] = defaultdict(list)
@@ -154,6 +156,12 @@ class ProvenanceGraph:
         self.semantic_adj: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
         self.semantic_rev_adj: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
         self.semantic_relations: list[tuple[str, str, str]] = []
+        self._store_semantic_relations = os.getenv("HOLMES_STORE_SEMANTIC_RELATIONS", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
         self._memory_vma_current_entity: dict[str, str] = {}
         self._entity_last_seen_ts: dict[str, datetime] = {}
         self._version_last_seen_ts: dict[str, datetime] = {}
@@ -169,6 +177,11 @@ class ProvenanceGraph:
         self._provenance_edge_append_time_seconds = 0.0
         self._edge_hook_time_seconds = 0.0
         self._native_record_graph_event_time_seconds = 0.0
+        self._detailed_graph_timers = os.getenv("HOLMES_GRAPH_DETAILED_TIMERS", "0").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
         self._event_ts_parse_time_seconds = 0.0
         self._entity_last_seen_update_time_seconds = 0.0
         self._memory_semantic_rewrite_time_seconds = 0.0
@@ -226,6 +239,20 @@ class ProvenanceGraph:
         self._ancestor_budget_check_events = 0
         self._native_backend = native_backend if native_backend is not None else NoopNativeBackend()
         self._native_graph_shadow_enabled = bool(getattr(self._native_backend, "available", False))
+        self._native_graph_write_primary_enabled = self._native_graph_shadow_enabled and bool(
+            getattr(self._native_backend, "graph_write_primary_available", False)
+        ) and (
+            os.getenv("HOLMES_NATIVE_GRAPH_WRITE_PRIMARY", "0").strip().lower() in {"1", "true", "yes", "on"}
+        )
+        self._native_graph_query_primary_enabled = self._native_graph_write_primary_enabled and bool(
+            getattr(self._native_backend, "graph_query_primary_available", False)
+        ) and (
+            os.getenv("HOLMES_NATIVE_GRAPH_QUERY_PRIMARY", "0").strip().lower() in {"1", "true", "yes", "on"}
+        )
+        self._native_graph_skip_python_edge_indexes_enabled = self._native_graph_query_primary_enabled and (
+            os.getenv("HOLMES_NATIVE_GRAPH_SKIP_PY_EDGE_INDEXES", "1").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
         self._pending_native_graph_payloads: list[dict] = []
         native_shadow_check_raw = os.getenv("HOLMES_NATIVE_SHADOW_CHECK", "0").strip().lower()
         self._native_graph_shadow_check_enabled = self._native_graph_shadow_enabled and (
@@ -241,6 +268,20 @@ class ProvenanceGraph:
     def set_native_backend(self, native_backend: NativeEngineBackend | None) -> None:
         self._native_backend = native_backend if native_backend is not None else NoopNativeBackend()
         self._native_graph_shadow_enabled = bool(getattr(self._native_backend, "available", False))
+        self._native_graph_write_primary_enabled = self._native_graph_shadow_enabled and bool(
+            getattr(self._native_backend, "graph_write_primary_available", False)
+        ) and (
+            os.getenv("HOLMES_NATIVE_GRAPH_WRITE_PRIMARY", "0").strip().lower() in {"1", "true", "yes", "on"}
+        )
+        self._native_graph_query_primary_enabled = self._native_graph_write_primary_enabled and bool(
+            getattr(self._native_backend, "graph_query_primary_available", False)
+        ) and (
+            os.getenv("HOLMES_NATIVE_GRAPH_QUERY_PRIMARY", "0").strip().lower() in {"1", "true", "yes", "on"}
+        )
+        self._native_graph_skip_python_edge_indexes_enabled = self._native_graph_query_primary_enabled and (
+            os.getenv("HOLMES_NATIVE_GRAPH_SKIP_PY_EDGE_INDEXES", "1").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
         self._pending_native_graph_payloads = []
         native_shadow_check_raw = os.getenv("HOLMES_NATIVE_SHADOW_CHECK", "0").strip().lower()
         self._native_graph_shadow_check_enabled = self._native_graph_shadow_enabled and (
@@ -261,22 +302,32 @@ class ProvenanceGraph:
     def edges(self) -> Sequence[Edge]:
         return self._edges_view
 
+    @property
+    def edge_count(self) -> int:
+        return len(self.runtime_edges) if self._store_runtime_edges else self._runtime_edge_count
+
     def _materialize_edge(self, index: int) -> Edge:
-        runtime_edge = self.runtime_edges[index]
-        record = self._provenance_edge_records[index]
+        return self._materialize_runtime_edge(self.runtime_edges[index])
+
+    def _materialize_runtime_edge(self, runtime_edge: RuntimeEdge) -> Edge:
         src_meta = self.version_nodes.get(runtime_edge.src)
         dst_meta = self.version_nodes.get(runtime_edge.dst)
         return Edge(
             src=runtime_edge.src,
             dst=runtime_edge.dst,
-            event_id=record.event_id,
-            event_type=record.event_type,
-            ts=record.ts,
+            event_id=runtime_edge.event_id,
+            event_type=runtime_edge.event_type,
+            ts=runtime_edge.ts,
             edge_type=runtime_edge.edge_type,
             relation=runtime_edge.relation,
             src_entity=src_meta.entity_id if src_meta is not None else None,
             dst_entity=dst_meta.entity_id if dst_meta is not None else None,
         )
+
+    def _append_runtime_edge(self, edge: RuntimeEdge) -> None:
+        self._runtime_edge_count += 1
+        if self._store_runtime_edges:
+            self.runtime_edges.append(edge)
 
     @staticmethod
     def _native_graph_payload_for_event(event: Event) -> dict:
@@ -313,17 +364,27 @@ class ProvenanceGraph:
         self._prune_hooks.clear()
 
     @staticmethod
-    def _semantic_relations_for_event(event: Event) -> list[tuple[str, str, str]]:
-        return list(event.semantic_relations)
+    def _semantic_relations_for_event(event: Event) -> Sequence[tuple[str, str, str]]:
+        return event.semantic_relations
 
     def _register_semantic_edge(self, relation: str, src_entity: str, dst_entity: str) -> None:
-        lookup_started = time.perf_counter()
-        src_node = self.current_version_node(src_entity)
-        dst_node = self.current_version_node(dst_entity)
-        self._semantic_current_version_lookup_time_seconds += time.perf_counter() - lookup_started
+        if not self._store_semantic_relations:
+            return
+        current_version = self.current_version
+        if self._native_graph_shadow_check_enabled:
+            src_node = self.current_version_node(src_entity)
+            dst_node = self.current_version_node(dst_entity)
+        elif self._detailed_graph_timers:
+            lookup_started = time.perf_counter()
+            src_node = current_version.get(src_entity)
+            dst_node = current_version.get(dst_entity)
+            self._semantic_current_version_lookup_time_seconds += time.perf_counter() - lookup_started
+        else:
+            src_node = current_version.get(src_entity)
+            dst_node = current_version.get(dst_entity)
         if not src_node or not dst_node:
             return
-        self.semantic_relations.append((canonical_relation(relation), src_entity, dst_entity))
+        self.semantic_relations.append((relation, src_entity, dst_entity))
         self.semantic_adj[relation][src_node].add(dst_node)
         self.semantic_rev_adj[relation][dst_node].add(src_node)
 
@@ -420,7 +481,7 @@ class ProvenanceGraph:
         *,
         observed_dt: datetime | None = None,
     ) -> str:
-        started = time.perf_counter()
+        started = time.perf_counter() if self._detailed_graph_timers else 0.0
         next_version = self._version_counter[entity_id] + 1
         self._version_counter[entity_id] = next_version
         node_id = f"{entity_id}#v{next_version}"
@@ -440,24 +501,35 @@ class ProvenanceGraph:
             prev_entity_ts = self._entity_last_seen_ts.get(entity_id)
             if prev_entity_ts is None or observed_dt > prev_entity_ts:
                 self._entity_last_seen_ts[entity_id] = observed_dt
-        self._new_version_node_time_seconds += time.perf_counter() - started
+        if self._detailed_graph_timers:
+            self._new_version_node_time_seconds += time.perf_counter() - started
         return node_id
 
     def current_version_node(self, entity_id: str | None) -> str | None:
         if not entity_id:
             return None
-        started = time.perf_counter()
-        try:
-            python_value = self.current_version.get(entity_id)
-            if self._native_graph_shadow_check_enabled:
-                self.flush_pending_native_graph_shadow()
-                self._native_graph_current_version_check_total += 1
-                native_value = self._native_backend.graph_current_version_node(entity_id)
-                if native_value != python_value:
-                    self._native_graph_current_version_mismatch_total += 1
-            return python_value
-        finally:
-            self._current_version_lookup_time_seconds += time.perf_counter() - started
+        if self._detailed_graph_timers:
+            started = time.perf_counter()
+            try:
+                python_value = self.current_version.get(entity_id)
+                if self._native_graph_shadow_check_enabled:
+                    self.flush_pending_native_graph_shadow()
+                    self._native_graph_current_version_check_total += 1
+                    native_value = self._native_backend.graph_current_version_node(entity_id)
+                    if native_value != python_value:
+                        self._native_graph_current_version_mismatch_total += 1
+                return python_value
+            finally:
+                self._current_version_lookup_time_seconds += time.perf_counter() - started
+
+        python_value = self.current_version.get(entity_id)
+        if self._native_graph_shadow_check_enabled:
+            self.flush_pending_native_graph_shadow()
+            self._native_graph_current_version_check_total += 1
+            native_value = self._native_backend.graph_current_version_node(entity_id)
+            if native_value != python_value:
+                self._native_graph_current_version_mismatch_total += 1
+        return python_value
 
     def _ensure_entity(self, entity_id: str) -> str:
         cur = self.current_version.get(entity_id)
@@ -478,16 +550,21 @@ class ProvenanceGraph:
         propagate_ancestor_delta: bool = True,
     ) -> None:
         version_nodes = self.version_nodes
-        node_meta_started = time.perf_counter()
-        try:
+        if self._detailed_graph_timers:
+            node_meta_started = time.perf_counter()
+            try:
+                src_meta = version_nodes[src_node]
+                dst_meta = version_nodes[dst_node]
+            finally:
+                self._node_meta_time_seconds += time.perf_counter() - node_meta_started
+        else:
             src_meta = version_nodes[src_node]
             dst_meta = version_nodes[dst_node]
-        finally:
-            self._node_meta_time_seconds += time.perf_counter() - node_meta_started
         if src_meta.created_at >= dst_meta.created_at:
             raise ValueError("Versioned DAG invariant violated: non-forward edge creation attempted")
 
-        typed_adjacency_started = time.perf_counter()
+        if self._detailed_graph_timers:
+            typed_adjacency_started = time.perf_counter()
         if edge_type == EdgeType.DATA_FLOW:
             adj_data_flow = self.adj_data_flow
             rev_adj_data_flow = self.rev_adj_data_flow
@@ -500,42 +577,141 @@ class ProvenanceGraph:
             rev_adj_version_transition[dst_node].add(src_node)
         else:
             raise ValueError(f"Unsupported edge_type: {edge_type}")
-        self._typed_adjacency_add_time_seconds += time.perf_counter() - typed_adjacency_started
+        if self._detailed_graph_timers:
+            self._typed_adjacency_add_time_seconds += time.perf_counter() - typed_adjacency_started
 
         self._union_adj_dirty = True
-        edge_id = self._edge_id_counter
-        self._edge_id_counter += 1
-        runtime_edge_started = time.perf_counter()
-        self.runtime_edges.append(
-            RuntimeEdge(
+        if self._detailed_graph_timers:
+            runtime_edge_started = time.perf_counter()
+        runtime_edge: RuntimeEdge | None = None
+        if self._store_runtime_edges or self._edge_hooks:
+            edge_id = self._edge_id_counter
+            self._edge_id_counter += 1
+            runtime_edge = RuntimeEdge(
                 edge_id=edge_id,
                 src=src_node,
                 dst=dst_node,
-                edge_type=edge_type,
-                relation=relation,
-            )
-        )
-        self._runtime_edge_append_time_seconds += time.perf_counter() - runtime_edge_started
-        provenance_edge_started = time.perf_counter()
-        self._provenance_edge_records.append(
-            ProvenanceEdgeRecord(
                 event_id=event.event_id,
                 event_type=event.event_type,
                 ts=event.ts,
+                edge_type=edge_type,
+                relation=relation,
             )
-        )
-        self._provenance_edge_append_time_seconds += time.perf_counter() - provenance_edge_started
-        emitted = self._materialize_edge(-1)
+            self._append_runtime_edge(runtime_edge)
+        else:
+            self._runtime_edge_count += 1
+        if self._detailed_graph_timers:
+            self._runtime_edge_append_time_seconds += time.perf_counter() - runtime_edge_started
         if self.ancestor_index_mode == "incremental" and propagate_ancestor_delta:
-            ancestor_delta_started = time.perf_counter()
+            if self._detailed_graph_timers:
+                ancestor_delta_started = time.perf_counter()
             self._propagate_ancestor_distance_delta(src_node, dst_node, edge_type)
-            self._ancestor_delta_propagation_time_seconds += time.perf_counter() - ancestor_delta_started
+            if self._detailed_graph_timers:
+                self._ancestor_delta_propagation_time_seconds += time.perf_counter() - ancestor_delta_started
         elif self.ancestor_index_mode != "incremental":
             self._ancestor_index_dirty = True
-        edge_hook_started = time.perf_counter()
-        for hook in self._edge_hooks:
-            hook(emitted)
-        self._edge_hook_time_seconds += time.perf_counter() - edge_hook_started
+        if self._edge_hooks:
+            assert runtime_edge is not None
+            emitted = self._materialize_runtime_edge(runtime_edge)
+            if self._detailed_graph_timers:
+                edge_hook_started = time.perf_counter()
+            for hook in self._edge_hooks:
+                hook(emitted)
+            if self._detailed_graph_timers:
+                self._edge_hook_time_seconds += time.perf_counter() - edge_hook_started
+
+    def _link_prev_version_edge(self, prev_node: str, new_node: str, event: Event) -> None:
+        if self._detailed_graph_timers:
+            typed_adjacency_started = time.perf_counter()
+        self.adj_version_transition[prev_node].add(new_node)
+        self.rev_adj_version_transition[new_node].add(prev_node)
+        if self._detailed_graph_timers:
+            self._typed_adjacency_add_time_seconds += time.perf_counter() - typed_adjacency_started
+
+        self._union_adj_dirty = True
+        if self._detailed_graph_timers:
+            runtime_edge_started = time.perf_counter()
+        runtime_edge: RuntimeEdge | None = None
+        if self._store_runtime_edges or self._edge_hooks:
+            edge_id = self._edge_id_counter
+            self._edge_id_counter += 1
+            runtime_edge = RuntimeEdge(
+                edge_id=edge_id,
+                src=prev_node,
+                dst=new_node,
+                event_id=event.event_id,
+                event_type=event.event_type,
+                ts=event.ts,
+                edge_type=EdgeType.VERSION_TRANSITION,
+                relation="prev_version",
+            )
+            self._append_runtime_edge(runtime_edge)
+        else:
+            self._runtime_edge_count += 1
+        if self._detailed_graph_timers:
+            self._runtime_edge_append_time_seconds += time.perf_counter() - runtime_edge_started
+        if self.ancestor_index_mode != "incremental":
+            self._ancestor_index_dirty = True
+        if self._edge_hooks:
+            assert runtime_edge is not None
+            emitted = self._materialize_runtime_edge(runtime_edge)
+            if self._detailed_graph_timers:
+                edge_hook_started = time.perf_counter()
+            for hook in self._edge_hooks:
+                hook(emitted)
+            if self._detailed_graph_timers:
+                self._edge_hook_time_seconds += time.perf_counter() - edge_hook_started
+
+    def _mirror_native_graph_edge_fast(
+        self,
+        src_node: str,
+        dst_node: str,
+        event: Event,
+        edge_type: EdgeType,
+        relation: str,
+    ) -> None:
+        if not self._native_graph_skip_python_edge_indexes_enabled:
+            if edge_type == EdgeType.VERSION_TRANSITION:
+                self.adj_version_transition[src_node].add(dst_node)
+                self.rev_adj_version_transition[dst_node].add(src_node)
+            else:
+                self.adj_data_flow[src_node].add(dst_node)
+                self.rev_adj_data_flow[dst_node].add(src_node)
+            self._union_adj_dirty = True
+
+        runtime_edge: RuntimeEdge | None = None
+        if self._store_runtime_edges or self._edge_hooks:
+            edge_id = self._edge_id_counter
+            self._edge_id_counter += 1
+            runtime_edge = RuntimeEdge(
+                edge_id=edge_id,
+                src=src_node,
+                dst=dst_node,
+                event_id=event.event_id,
+                event_type=event.event_type,
+                ts=event.ts,
+                edge_type=edge_type,
+                relation=relation,
+            )
+            self._append_runtime_edge(runtime_edge)
+        else:
+            self._runtime_edge_count += 1
+
+        if self._native_graph_query_primary_enabled:
+            self._ancestor_index_dirty = True
+        elif edge_type == EdgeType.DATA_FLOW:
+            if self.ancestor_index_mode == "incremental":
+                self._propagate_ancestor_distance_delta(src_node, dst_node, edge_type)
+            else:
+                self._ancestor_index_dirty = True
+        elif self.ancestor_index_mode != "incremental":
+            self._ancestor_index_dirty = True
+
+        if self._edge_hooks:
+            assert runtime_edge is not None
+            emitted = self._materialize_runtime_edge(runtime_edge)
+            for hook in self._edge_hooks:
+                hook(emitted)
 
     def _inherit_zero_cost_ancestor_state(self, src_node: str, dst_node: str) -> None:
         if self._use_on_demand_ancestor:
@@ -671,21 +847,18 @@ class ProvenanceGraph:
         prev_node: str | None = None,
     ) -> str:
         prev = prev_node if prev_node is not None else self._ensure_entity(entity_id)
-        new_version_started = time.perf_counter()
+        if self._detailed_graph_timers:
+            new_version_started = time.perf_counter()
         new_node = self._new_version_node(entity_id, observed_dt=event_dt)
-        self._bump_entity_new_version_time_seconds += time.perf_counter() - new_version_started
+        if self._detailed_graph_timers:
+            self._bump_entity_new_version_time_seconds += time.perf_counter() - new_version_started
         self._inherit_zero_cost_ancestor_state(prev, new_node)
         self.current_version[entity_id] = new_node
-        prev_version_link_started = time.perf_counter()
-        self._link_version_edge(
-            prev,
-            new_node,
-            event,
-            edge_type=EdgeType.VERSION_TRANSITION,
-            relation="prev_version",
-            propagate_ancestor_delta=False,
-        )
-        self._bump_entity_prev_version_link_time_seconds += time.perf_counter() - prev_version_link_started
+        if self._detailed_graph_timers:
+            prev_version_link_started = time.perf_counter()
+        self._link_prev_version_edge(prev, new_node, event)
+        if self._detailed_graph_timers:
+            self._bump_entity_prev_version_link_time_seconds += time.perf_counter() - prev_version_link_started
         return new_node
 
     def _all_versions(self, entity_id: str) -> list[str]:
@@ -802,8 +975,15 @@ class ProvenanceGraph:
         """
         if not event.subject or not event.object:
             return None
+        if self._native_graph_write_primary_enabled and not event.is_memory_object:
+            return self._add_event_native_write_primary(event)
+        if self._native_graph_query_primary_enabled:
+            self._native_graph_query_primary_enabled = False
+            self._native_graph_skip_python_edge_indexes_enabled = False
         if self._native_graph_shadow_enabled:
             self._pending_native_graph_payloads.append(self._native_graph_payload_for_event(event))
+        if not self._detailed_graph_timers:
+            return self._add_event_fast(event)
         ensure_entity = self._ensure_entity
         bump_entity = self._bump_entity
         link_version_edge = self._link_version_edge
@@ -813,9 +993,10 @@ class ProvenanceGraph:
         event_ts_parse_started = time.perf_counter()
         event_dt = event.parsed_ts if event.parsed_ts is not None else self._parse_ts(event.ts)
         self._event_ts_parse_time_seconds += time.perf_counter() - event_ts_parse_started
-        event_semantic_extract_started = time.perf_counter()
+        event_semantic_extract_started = time.perf_counter() if self._detailed_graph_timers else 0.0
         semantic_relations = self._semantic_relations_for_event(event)
-        self._event_semantic_extract_time_seconds += time.perf_counter() - event_semantic_extract_started
+        if self._detailed_graph_timers:
+            self._event_semantic_extract_time_seconds += time.perf_counter() - event_semantic_extract_started
         memory_transition: tuple[str, str] | None = None
         edges_linked_this_event = 0
         if event.is_memory_object:
@@ -934,10 +1115,12 @@ class ProvenanceGraph:
             self.process_parents[event.object].add(event.subject)
             self._process_ancestor_cache.clear()
             self._process_parent_update_time_seconds += time.perf_counter() - process_parent_update_started
-        semantic_register_started = time.perf_counter()
-        for relation, semantic_src, semantic_dst in semantic_relations:
-            register_semantic_edge(relation, semantic_src, semantic_dst)
-        self._semantic_register_time_seconds += time.perf_counter() - semantic_register_started
+        if semantic_relations:
+            semantic_register_started = time.perf_counter() if self._detailed_graph_timers else 0.0
+            for relation, semantic_src, semantic_dst in semantic_relations:
+                register_semantic_edge(relation, semantic_src, semantic_dst)
+            if self._detailed_graph_timers:
+                self._semantic_register_time_seconds += time.perf_counter() - semantic_register_started
         self.maybe_switch_to_on_demand_ancestor_mode()
         return_payload_started = time.perf_counter()
         payload = {
@@ -948,6 +1131,250 @@ class ProvenanceGraph:
         }
         self._add_event_return_payload_time_seconds += time.perf_counter() - return_payload_started
         return payload
+
+    def _add_event_fast(self, event: Event) -> dict[str, str] | None:
+        ensure_entity = self._ensure_entity
+        bump_entity = self._bump_entity
+        link_version_edge = self._link_version_edge
+        current_version = self.current_version
+
+        event_dt = event.parsed_ts if event.parsed_ts is not None else self._parse_ts(event.ts)
+        semantic_relations = self._semantic_relations_for_event(event)
+        memory_transition: tuple[str, str] | None = None
+        edges_linked_this_event = 0
+        if event.is_memory_object:
+            original_object = event.object
+            synchronized_object, memory_transition = self._synchronize_memory_vma(
+                event,
+                semantic_relations=semantic_relations,
+            )
+            event.object = synchronized_object
+            raw = event.raw if isinstance(event.raw, dict) else None
+            cdr = raw.get("cdr") if isinstance(raw, dict) and isinstance(raw.get("cdr"), dict) else None
+            relations = cdr.get("semantic_relations") if isinstance(cdr, dict) and isinstance(cdr.get("semantic_relations"), list) else None
+            if relations is not None:
+                for item in relations:
+                    if isinstance(item, dict) and item.get("dst") == original_object:
+                        item["dst"] = synchronized_object
+            if synchronized_object != original_object:
+                semantic_relations = [
+                    (relation, semantic_src, synchronized_object if semantic_dst == original_object else semantic_dst)
+                    for relation, semantic_src, semantic_dst in semantic_relations
+                ]
+            self._events_with_memory_sync += 1
+
+        src_entity, dst_entity = self._flow_direction(event)
+        ensure_entity(src_entity)
+        ensure_entity(dst_entity)
+        if event_dt is not None:
+            self._entity_last_seen_ts[src_entity] = event_dt
+            self._entity_last_seen_ts[dst_entity] = event_dt
+
+        pre_src = current_version[src_entity]
+        pre_dst = current_version[dst_entity]
+        changed_entities = self._entities_requiring_new_version(event)
+        if dst_entity not in changed_entities:
+            changed_entities.add(dst_entity)
+        changed_count = len(changed_entities)
+        self._changed_entities_total += changed_count
+        self._max_changed_entities = max(self._max_changed_entities, changed_count)
+
+        if changed_count == 1:
+            changed_entity = next(iter(changed_entities))
+            changed_prev = current_version[changed_entity]
+            changed_post = bump_entity(
+                changed_entity,
+                event,
+                event_dt=event_dt,
+                prev_node=changed_prev,
+            )
+            edges_linked_this_event += 1
+            flow_dst = changed_post if changed_entity == dst_entity else pre_dst
+        else:
+            post_by_entity: dict[str, str] = {}
+            prev_by_entity = {entity_id: current_version[entity_id] for entity_id in changed_entities}
+            for entity_id in sorted(changed_entities):
+                post_by_entity[entity_id] = bump_entity(
+                    entity_id,
+                    event,
+                    event_dt=event_dt,
+                    prev_node=prev_by_entity[entity_id],
+                )
+                edges_linked_this_event += 1
+            flow_dst = post_by_entity.get(dst_entity, pre_dst)
+
+        flow_src = pre_src
+        link_version_edge(
+            flow_src,
+            flow_dst,
+            event,
+            edge_type=EdgeType.DATA_FLOW,
+            relation="flow",
+        )
+        edges_linked_this_event += 1
+        if memory_transition is not None:
+            previous_memory_entity, current_memory_entity = memory_transition
+            previous_memory_node = ensure_entity(previous_memory_entity)
+            current_memory_node = current_version[current_memory_entity]
+            if previous_memory_node != current_memory_node:
+                link_version_edge(
+                    previous_memory_node,
+                    current_memory_node,
+                    event,
+                    edge_type=EdgeType.VERSION_TRANSITION,
+                    relation="vma_prev_version",
+                )
+                edges_linked_this_event += 1
+
+        self._edges_linked_total += edges_linked_this_event
+        self._max_edges_linked_in_event = max(self._max_edges_linked_in_event, edges_linked_this_event)
+        if self._path_factor_cache:
+            self._path_factor_cache.clear()
+
+        # Process lineage relation for common-ancestor checks.
+        if event.event_type_lower in {"proc_to_proc", "fork"} and self._is_process_node(event.subject) and self._is_process_node(event.object):
+            self.process_parents[event.object].add(event.subject)
+            self._process_ancestor_cache.clear()
+        if semantic_relations:
+            for relation, semantic_src, semantic_dst in semantic_relations:
+                self._register_semantic_edge(relation, semantic_src, semantic_dst)
+        self.maybe_switch_to_on_demand_ancestor_mode()
+        return {
+            "flow_src_version": flow_src,
+            "flow_dst_version": flow_dst,
+            "subject_node_id": current_version[event.subject],
+            "object_node_id": current_version[event.object],
+        }
+
+    def _add_event_native_write_primary(self, event: Event) -> dict[str, str] | None:
+        payload = self._native_graph_payload_for_event(event)
+        results = self._native_backend.apply_graph_payloads([payload])
+        result = results[0] if results else None
+        if not isinstance(result, dict):
+            return None
+        return self._apply_native_graph_result(event, result)
+
+    def add_event_batch_native_write_primary(self, events: list[Event]) -> list[dict[str, str] | None] | None:
+        if not self._native_graph_write_primary_enabled:
+            return None
+        if any(event.is_memory_object for event in events):
+            return None
+        payloads = [self._native_graph_payload_for_event(event) for event in events]
+        if (
+            self._native_graph_skip_python_edge_indexes_enabled
+            and not self._store_runtime_edges
+            and not self._edge_hooks
+            and hasattr(self._native_backend, "apply_graph_payloads_compact")
+        ):
+            results = self._native_backend.apply_graph_payloads_compact(payloads)
+        else:
+            results = self._native_backend.apply_graph_payloads(payloads)
+        if len(results) != len(events):
+            return None
+        out: list[dict[str, str] | None] = []
+        for event, result in zip(events, results, strict=True):
+            if not isinstance(result, dict):
+                out.append(None)
+                continue
+            out.append(self._apply_native_graph_result(event, result))
+        return out
+
+    def _apply_native_graph_result(self, event: Event, result: dict) -> dict[str, str] | None:
+        flow_src = result.get("flow_src_version")
+        flow_dst = result.get("flow_dst_version")
+        subject_node = result.get("subject_node_id")
+        object_node = result.get("object_node_id")
+        if not all(isinstance(value, str) and value for value in (flow_src, flow_dst, subject_node, object_node)):
+            return None
+
+        event_dt = event.parsed_ts if event.parsed_ts is not None else self._parse_ts(event.ts)
+        semantic_relations = self._semantic_relations_for_event(event)
+        created_nodes = result.get("created_version_nodes")
+        if isinstance(created_nodes, list):
+            for item in created_nodes:
+                if not isinstance(item, (list, tuple)) or len(item) < 3:
+                    continue
+                node_id = str(item[0])
+                entity_id = str(item[1])
+                try:
+                    version = int(item[2])
+                except (TypeError, ValueError):
+                    continue
+                observed = bool(item[3]) if len(item) >= 4 else False
+                if node_id not in self.version_nodes:
+                    self.version_nodes[node_id] = VersionedNode(
+                        entity_id=entity_id,
+                        version=version,
+                        created_at=self._next_tick(),
+                    )
+                    self.entity_versions[entity_id].append(node_id)
+                    self.nodes.add(entity_id)
+                    if self._native_graph_query_primary_enabled:
+                        self._ancestor_index_dirty = True
+                    elif not self._use_on_demand_ancestor:
+                        self._ancestors_by_node[node_id] = {node_id}
+                        self._min_dist_from_ancestor[node_id] = {node_id: 0}
+                if self._version_counter[entity_id] < version:
+                    self._version_counter[entity_id] = version
+                if observed and event_dt is not None:
+                    self._version_last_seen_ts[node_id] = event_dt
+                    prev_entity_ts = self._entity_last_seen_ts.get(entity_id)
+                    if prev_entity_ts is None or event_dt > prev_entity_ts:
+                        self._entity_last_seen_ts[entity_id] = event_dt
+
+        src_entity, dst_entity = self._flow_direction(event)
+        if event_dt is not None:
+            self._entity_last_seen_ts[src_entity] = event_dt
+            self._entity_last_seen_ts[dst_entity] = event_dt
+        if event.subject:
+            self.current_version[event.subject] = subject_node
+        if event.object:
+            self.current_version[event.object] = object_node
+        if dst_entity:
+            self.current_version[dst_entity] = str(flow_dst)
+
+        edges_linked_this_event = 0
+        created_edges = result.get("created_edges")
+        if isinstance(created_edges, list):
+            for item in created_edges:
+                if not isinstance(item, (list, tuple)) or len(item) < 4:
+                    continue
+                src_node = str(item[0])
+                dst_node = str(item[1])
+                edge_type_raw = str(item[2])
+                relation = str(item[3])
+                edge_type = EdgeType.VERSION_TRANSITION if edge_type_raw == "version_transition" else EdgeType.DATA_FLOW
+                if edge_type == EdgeType.VERSION_TRANSITION and not self._native_graph_query_primary_enabled:
+                    self._inherit_zero_cost_ancestor_state(src_node, dst_node)
+                self._mirror_native_graph_edge_fast(src_node, dst_node, event, edge_type, relation)
+                edges_linked_this_event += 1
+        elif self._native_graph_skip_python_edge_indexes_enabled and not self._store_runtime_edges and not self._edge_hooks:
+            try:
+                compact_edge_count = int(result.get("created_edge_count", 0))
+            except (TypeError, ValueError):
+                compact_edge_count = 0
+            if compact_edge_count > 0:
+                self._runtime_edge_count += compact_edge_count
+                self._ancestor_index_dirty = True
+                edges_linked_this_event += compact_edge_count
+        self._edges_linked_total += edges_linked_this_event
+        self._max_edges_linked_in_event = max(self._max_edges_linked_in_event, edges_linked_this_event)
+        if self._path_factor_cache:
+            self._path_factor_cache.clear()
+
+        if event.event_type_lower in {"proc_to_proc", "fork"} and self._is_process_node(event.subject) and self._is_process_node(event.object):
+            self.process_parents[event.object].add(event.subject)
+            self._process_ancestor_cache.clear()
+        if semantic_relations:
+            for relation, semantic_src, semantic_dst in semantic_relations:
+                self._register_semantic_edge(relation, semantic_src, semantic_dst)
+        self.maybe_switch_to_on_demand_ancestor_mode()
+        return {
+            "flow_src_version": str(flow_src),
+            "flow_dst_version": str(flow_dst),
+            "subject_node_id": str(subject_node),
+            "object_node_id": str(object_node),
+        }
 
     def nodes_on_shortest_version_path(self, src: str, dst: str) -> set[str]:
         version_path = self._shortest_version_path(src, dst)
@@ -1012,11 +1439,7 @@ class ProvenanceGraph:
 
         cutoff = watermark - timedelta(seconds=int(retention_seconds))
 
-        incident_edge_counts_by_version: dict[str, int] = defaultdict(int)
-        for edge in self.runtime_edges:
-            incident_edge_counts_by_version[edge.src] += 1
-            if edge.dst != edge.src:
-                incident_edge_counts_by_version[edge.dst] += 1
+        incident_edge_counts_by_version = self._incident_edge_counts_by_version()
 
         removable_version_nodes: set[str] = set()
         eligible_versions: list[tuple[datetime, str]] = []
@@ -1041,7 +1464,7 @@ class ProvenanceGraph:
                     removable_version_nodes.add(node_id)
 
         current_version_nodes = len(self.version_nodes)
-        current_edges = len(self.edges)
+        current_edges = self.edge_count
         removable_version_estimate = len(removable_version_nodes)
         removable_edge_estimate = sum(incident_edge_counts_by_version.get(node_id, 0) for node_id in removable_version_nodes)
         low_watermark_ratio = min(1.0, max(0.0, float(cap_low_watermark_ratio)))
@@ -1082,17 +1505,18 @@ class ProvenanceGraph:
         if not removable_version_nodes:
             return {"entities_removed": 0, "version_nodes_removed": 0, "edges_removed": 0}
 
-        old_edge_count = len(self.runtime_edges)
+        old_edge_count = self.edge_count
         old_semantic_count = len(self.semantic_relations)
-        kept_runtime_edges: list[RuntimeEdge] = []
-        kept_provenance_records: list[ProvenanceEdgeRecord] = []
-        for edge, record in zip(self.runtime_edges, self._provenance_edge_records, strict=False):
-            if edge.src in removable_version_nodes or edge.dst in removable_version_nodes:
-                continue
-            kept_runtime_edges.append(edge)
-            kept_provenance_records.append(record)
-        self.runtime_edges = kept_runtime_edges
-        self._provenance_edge_records = kept_provenance_records
+        if self._store_runtime_edges:
+            kept_runtime_edges: list[RuntimeEdge] = []
+            for edge in self.runtime_edges:
+                if edge.src in removable_version_nodes or edge.dst in removable_version_nodes:
+                    continue
+                kept_runtime_edges.append(edge)
+            self.runtime_edges = kept_runtime_edges
+            self._runtime_edge_count = len(self.runtime_edges)
+        else:
+            self._remove_pruned_nodes_from_typed_adjacency(removable_version_nodes)
         for node_id in removable_version_nodes:
             self.version_nodes.pop(node_id, None)
             self._ancestors_by_node.pop(node_id, None)
@@ -1138,7 +1562,11 @@ class ProvenanceGraph:
 
         self._process_ancestor_cache.clear()
         self._path_factor_cache.clear()
-        self._rebuild_adjacency_only_from_current_state()
+        if self._store_runtime_edges:
+            self._rebuild_adjacency_only_from_current_state()
+        else:
+            self._rebuild_union_adjacency_from_typed()
+            self._rebuild_semantic_adjacency()
         self._remove_pruned_nodes_from_indexes(removable_version_nodes)
         removed_entities_payload = set(removable_entities)
         removed_versions_payload = set(removable_version_nodes)
@@ -1147,12 +1575,90 @@ class ProvenanceGraph:
         result = {
             "entities_removed": len(removable_entities),
             "version_nodes_removed": len(removable_version_nodes),
-            "edges_removed": old_edge_count - len(self.runtime_edges),
+            "edges_removed": old_edge_count - self.edge_count,
             "semantic_edges_removed": old_semantic_count - len(self.semantic_relations),
         }
         return result
 
+    def _incident_edge_counts_by_version(self) -> dict[str, int]:
+        incident_edge_counts_by_version: dict[str, int] = defaultdict(int)
+        if self._store_runtime_edges:
+            for edge in self.runtime_edges:
+                incident_edge_counts_by_version[edge.src] += 1
+                if edge.dst != edge.src:
+                    incident_edge_counts_by_version[edge.dst] += 1
+            return incident_edge_counts_by_version
+        for adjacency in (self.adj_data_flow, self.adj_version_transition):
+            for src, nbrs in adjacency.items():
+                incident_edge_counts_by_version[src] += len(nbrs)
+                for dst in nbrs:
+                    if dst != src:
+                        incident_edge_counts_by_version[dst] += 1
+        return incident_edge_counts_by_version
+
+    @staticmethod
+    def _filter_forward_adjacency(
+        adjacency: dict[str, set[str]],
+        removed: set[str],
+    ) -> tuple[dict[str, set[str]], int]:
+        kept_adjacency: dict[str, set[str]] = defaultdict(set)
+        removed_edges = 0
+        for src, nbrs in adjacency.items():
+            if src in removed:
+                removed_edges += len(nbrs)
+                continue
+            kept = {dst for dst in nbrs if dst not in removed}
+            removed_edges += len(nbrs) - len(kept)
+            if kept:
+                kept_adjacency[src] = kept
+        return kept_adjacency, removed_edges
+
+    @staticmethod
+    def _reverse_adjacency(adjacency: dict[str, set[str]]) -> dict[str, set[str]]:
+        reverse: dict[str, set[str]] = defaultdict(set)
+        for src, nbrs in adjacency.items():
+            for dst in nbrs:
+                reverse[dst].add(src)
+        return reverse
+
+    def _remove_pruned_nodes_from_typed_adjacency(self, removed: set[str]) -> None:
+        self.adj_data_flow, data_removed = self._filter_forward_adjacency(self.adj_data_flow, removed)
+        self.adj_version_transition, version_removed = self._filter_forward_adjacency(
+            self.adj_version_transition,
+            removed,
+        )
+        self.rev_adj_data_flow = self._reverse_adjacency(self.adj_data_flow)
+        self.rev_adj_version_transition = self._reverse_adjacency(self.adj_version_transition)
+        self._runtime_edge_count = max(0, self._runtime_edge_count - data_removed - version_removed)
+
+    def _rebuild_union_adjacency_from_typed(self) -> None:
+        self.adj = defaultdict(set)
+        self.rev_adj = defaultdict(set)
+        for adjacency in (self.adj_data_flow, self.adj_version_transition):
+            for src, nbrs in adjacency.items():
+                for dst in nbrs:
+                    if src not in self.version_nodes or dst not in self.version_nodes:
+                        continue
+                    self.adj[src].add(dst)
+                    self.rev_adj[dst].add(src)
+        self._union_adj_dirty = False
+
+    def _rebuild_semantic_adjacency(self) -> None:
+        self.semantic_adj = defaultdict(lambda: defaultdict(set))
+        self.semantic_rev_adj = defaultdict(lambda: defaultdict(set))
+        for relation, src_entity, dst_entity in self.semantic_relations:
+            src_node = self.current_version_node(src_entity)
+            dst_node = self.current_version_node(dst_entity)
+            if not src_node or not dst_node:
+                continue
+            self.semantic_adj[relation][src_node].add(dst_node)
+            self.semantic_rev_adj[relation][dst_node].add(src_node)
+
     def _rebuild_adjacency_only_from_current_state(self) -> None:
+        if not self._store_runtime_edges:
+            self._rebuild_union_adjacency_from_typed()
+            self._rebuild_semantic_adjacency()
+            return
         self.adj = defaultdict(set)
         self.rev_adj = defaultdict(set)
         self.adj_data_flow = defaultdict(set)
@@ -1209,6 +1715,21 @@ class ProvenanceGraph:
         self._ancestor_index_dirty = False
 
     def _rebuild_indexes_from_current_state(self) -> None:
+        data_flow_edges: list[tuple[str, str]] | None = None
+        version_transition_edges: list[tuple[str, str]] | None = None
+        if not self._store_runtime_edges:
+            data_flow_edges = [
+                (src, dst)
+                for src, nbrs in self.adj_data_flow.items()
+                for dst in nbrs
+                if src in self.version_nodes and dst in self.version_nodes
+            ]
+            version_transition_edges = [
+                (src, dst)
+                for src, nbrs in self.adj_version_transition.items()
+                for dst in nbrs
+                if src in self.version_nodes and dst in self.version_nodes
+            ]
         self.adj = defaultdict(set)
         self.rev_adj = defaultdict(set)
         self.adj_data_flow = defaultdict(set)
@@ -1223,22 +1744,41 @@ class ProvenanceGraph:
             for node_id in self.version_nodes:
                 self._ancestors_by_node[node_id] = {node_id}
                 self._min_dist_from_ancestor[node_id] = {node_id: 0}
-        for edge in self.runtime_edges:
-            if edge.src not in self.version_nodes or edge.dst not in self.version_nodes:
-                continue
-            if edge.edge_type == EdgeType.DATA_FLOW:
-                self.adj_data_flow[edge.src].add(edge.dst)
-                self.rev_adj_data_flow[edge.dst].add(edge.src)
-            else:
-                self.adj_version_transition[edge.src].add(edge.dst)
-                self.rev_adj_version_transition[edge.dst].add(edge.src)
-            self.adj[edge.src].add(edge.dst)
-            self.rev_adj[edge.dst].add(edge.src)
-        if not self._use_on_demand_ancestor:
+        if self._store_runtime_edges:
             for edge in self.runtime_edges:
                 if edge.src not in self.version_nodes or edge.dst not in self.version_nodes:
                     continue
-                self._propagate_ancestor_distance_delta(edge.src, edge.dst, edge.edge_type)
+                if edge.edge_type == EdgeType.DATA_FLOW:
+                    self.adj_data_flow[edge.src].add(edge.dst)
+                    self.rev_adj_data_flow[edge.dst].add(edge.src)
+                else:
+                    self.adj_version_transition[edge.src].add(edge.dst)
+                    self.rev_adj_version_transition[edge.dst].add(edge.src)
+                self.adj[edge.src].add(edge.dst)
+                self.rev_adj[edge.dst].add(edge.src)
+        else:
+            for src, dst in data_flow_edges or []:
+                self.adj_data_flow[src].add(dst)
+                self.rev_adj_data_flow[dst].add(src)
+                self.adj[src].add(dst)
+                self.rev_adj[dst].add(src)
+            for src, dst in version_transition_edges or []:
+                self.adj_version_transition[src].add(dst)
+                self.rev_adj_version_transition[dst].add(src)
+                self.adj[src].add(dst)
+                self.rev_adj[dst].add(src)
+            self._runtime_edge_count = len(data_flow_edges or []) + len(version_transition_edges or [])
+        if not self._use_on_demand_ancestor:
+            if self._store_runtime_edges:
+                for edge in self.runtime_edges:
+                    if edge.src not in self.version_nodes or edge.dst not in self.version_nodes:
+                        continue
+                    self._propagate_ancestor_distance_delta(edge.src, edge.dst, edge.edge_type)
+            else:
+                for src, dst in data_flow_edges or []:
+                    self._propagate_ancestor_distance_delta(src, dst, EdgeType.DATA_FLOW)
+                for src, dst in version_transition_edges or []:
+                    self._propagate_ancestor_distance_delta(src, dst, EdgeType.VERSION_TRANSITION)
         for relation, src_entity, dst_entity in self.semantic_relations:
             src_node = self.current_version_node(src_entity)
             dst_node = self.current_version_node(dst_entity)
@@ -1254,6 +1794,10 @@ class ProvenanceGraph:
             self.add_event(event)
 
     def has_path(self, src: str, dst: str) -> bool:
+        if self._native_graph_query_primary_enabled:
+            value = self._native_backend.graph_has_path(src, dst)
+            if value is not None:
+                return bool(value)
         return self.path(src, dst) is not None
 
     def has_path_fast(self, src: str, dst: str) -> bool:
@@ -1262,6 +1806,10 @@ class ProvenanceGraph:
 
         This avoids shortest-path BFS when only connectivity is needed.
         """
+        if self._native_graph_query_primary_enabled:
+            value = self._native_backend.graph_has_path(src, dst)
+            if value is not None:
+                return bool(value)
         if src == dst:
             return True
         src_nodes = set(self._resolve_query_nodes(src))
@@ -1348,6 +1896,8 @@ class ProvenanceGraph:
         - If no src -> dst path exists, returns None.
         - If src == dst and the node exists, returns 0.
         """
+        if self._native_graph_query_primary_enabled:
+            return self._native_backend.graph_shortest_path_len(src, dst)
         if src == dst:
             return 0 if src in self.nodes or src in self.version_nodes else None
         if self._use_on_demand_ancestor:
@@ -1452,6 +2002,8 @@ class ProvenanceGraph:
         return self.exact_mac_size(src, dst)
 
     def exact_mac_size(self, src: str, dst: str) -> int | None:
+        if self._native_graph_query_primary_enabled:
+            return self._native_backend.graph_ac_min_size(src, dst)
         if not self._use_on_demand_ancestor:
             self._ensure_ancestor_index()
         if src in self.version_nodes or dst in self.version_nodes:
@@ -1470,6 +2022,10 @@ class ProvenanceGraph:
         """
         Backward-compatible alias derived from exact MAC size.
         """
+        if self._native_graph_query_primary_enabled:
+            value = self._native_backend.graph_dependency_strength(src, dst)
+            if value is not None:
+                return float(value)
         self._ensure_ancestor_index()
         mac_size = self.exact_mac_size(src, dst)
         if mac_size is None or mac_size <= 0:
@@ -1683,6 +2239,8 @@ class ProvenanceGraph:
         """
         Unified path-factor definition: exact |MAC|.
         """
+        if self._native_graph_query_primary_enabled:
+            return self._native_backend.graph_path_factor(src, dst)
         self._ensure_ancestor_index()
         mac_size = self.exact_mac_size(src, dst)
         if mac_size is None:
@@ -1696,6 +2254,11 @@ class ProvenanceGraph:
         - Unreachable is normalized to None.
         """
         return self.path_factor(src, dst)
+
+    def path_factors_for_edges(self, pairs: list[tuple[str, str]]) -> list[float | None]:
+        if self._native_graph_query_primary_enabled:
+            return self._native_backend.graph_path_factors(pairs)
+        return [self.path_factor(src, dst) for src, dst in pairs]
 
     def path(self, src: str, dst: str) -> list[str] | None:
         """Return one shortest path from src to dst if it exists."""

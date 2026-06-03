@@ -26,6 +26,26 @@ def test_op_write_flow_process_to_file():
     assert flow_edges[0].src_entity == "proc:p" and flow_edges[0].dst_entity == "file:f"
 
 
+def test_semantic_relation_storage_can_be_disabled(monkeypatch):
+    monkeypatch.setenv("HOLMES_STORE_SEMANTIC_RELATIONS", "0")
+    g = ProvenanceGraph()
+    g.add_event(
+        Event(
+            event_id="e1",
+            ts=None,
+            event_type="write",
+            subject="proc:p",
+            object="file:f",
+            raw={},
+            semantic_relations=(("write", "proc:p", "file:f"),),
+        )
+    )
+
+    assert g.semantic_relations == []
+    assert not g.semantic_adj
+    assert g.has_path("proc:p", "file:f") is True
+
+
 def test_op_read_flow_file_to_process():
     g = ProvenanceGraph()
     g.add_event(Event(event_id="e1", ts=None, event_type="read", subject="proc:p", object="file:f", raw={}))
@@ -84,6 +104,38 @@ def test_op_recv_flow_socket_to_process():
     flow_edges = [e for e in g.edges if e.relation == "flow"]
     assert len(flow_edges) == 1
     assert flow_edges[0].src_entity == "sock:s" and flow_edges[0].dst_entity == "proc:p"
+
+
+def test_runtime_edge_storage_can_be_disabled_without_losing_reachability(monkeypatch):
+    monkeypatch.setenv("HOLMES_STORE_RUNTIME_EDGES", "0")
+    g = ProvenanceGraph()
+    g.add_event(Event(event_id="e1", ts=None, event_type="write", subject="proc:p", object="file:f", raw={}))
+
+    assert g.edge_count == 2
+    assert len(g.edges) == 0
+    assert g.has_path("proc:p", "file:f") is True
+    assert g.shortest_path_len("proc:p", "file:f") == 1
+
+
+def test_runtime_edge_storage_disabled_prune_keeps_typed_adjacency_consistent(monkeypatch):
+    monkeypatch.setenv("HOLMES_STORE_RUNTIME_EDGES", "0")
+    g = ProvenanceGraph()
+    g.add_event(Event(event_id="e1", ts="2025-01-01T00:00:00Z", event_type="write", subject="proc:old", object="file:old", raw={}))
+    g.add_event(Event(event_id="e2", ts="2025-03-15T00:00:00Z", event_type="write", subject="proc:new", object="file:new", raw={}))
+
+    pruned = g.prune_stale_orphaned(
+        watermark_ts="2025-04-15T00:00:00Z",
+        retention_seconds=30 * 24 * 60 * 60,
+        protected_entities={"proc:new", "file:new"},
+        protected_version_nodes=set(),
+    )
+
+    assert pruned["version_nodes_removed"] >= 1
+    assert g.edge_count == sum(len(v) for v in g.adj_data_flow.values()) + sum(
+        len(v) for v in g.adj_version_transition.values()
+    )
+    assert g.has_path("proc:new", "file:new") is True
+    assert g.has_path("proc:old", "file:old") is False
 
 
 def test_prune_stale_orphaned_removes_old_benign_entities_but_keeps_protected():

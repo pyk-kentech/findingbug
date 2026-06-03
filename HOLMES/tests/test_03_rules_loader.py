@@ -50,7 +50,7 @@ rules:
         load_rules_yaml(p)
         assert False, "expected RuleValidationError"
     except RuleValidationError as exc:
-        assert str(exc) == "event_predicate supports exactly one key: op or event_type"
+        assert str(exc) == "event_predicate supports exactly one key: op, event_type, or event_types"
 
 
 def test_event_predicate_invalid_key_rejected(tmp_path):
@@ -70,7 +70,7 @@ rules:
         load_rules_yaml(p)
         assert False, "expected RuleValidationError"
     except RuleValidationError as exc:
-        assert str(exc) == "event_predicate supports exactly one key: op or event_type"
+        assert str(exc) == "event_predicate supports exactly one key: op, event_type, or event_types"
 
 
 def test_json_rules_loader_accepts_sigma_rule_bundle(tmp_path):
@@ -243,3 +243,5 @@ def test_darpa_tc_e3_ruleset_loads(tmp_path):
     assert any(rule.rule_id == "DARPA_EXFIL_REMOTE_CONNECT" for rule in ruleset.rules)
     exfil_rule = next(rule for rule in ruleset.rules if rule.rule_id == "DARPA_EXFIL_REMOTE_CONNECT")
     assert exfil_rule.bypass_benign_filter is True
+    assert exfil_rule.apt_stage == "Establish Foothold"
+    assert exfil_rule.stage == 2

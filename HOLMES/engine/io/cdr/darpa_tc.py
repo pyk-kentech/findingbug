@@ -39,6 +39,29 @@ def _first(raw: dict[str, Any], *keys: str) -> Any:
     return None
 
 
+def _reference_uuid(value: Any) -> str | None:
+    value = _unwrap_scalar(value)
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    if not isinstance(value, dict):
+        return None
+    uuid = _first(value, "uuid", "UUID", "subjectUuid", "predicateObjectUuid", "id")
+    if isinstance(uuid, (str, int)):
+        text = str(uuid).strip()
+        return text or None
+    return None
+
+
+def _is_path_like(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text:
+        return False
+    return text.startswith("/") or "\\" in text or (len(text) >= 3 and text[1] == ":" and text[2] in {"\\", "/"})
+
+
 def _flatten_namespace_tokens(value: Any) -> set[str]:
     tokens: set[str] = set()
     if isinstance(value, dict):
@@ -131,10 +154,16 @@ class _DarpaTA1Parser(ABC):
             if cached and cached.get("entity"):
                 return cached["entity"]
             return self._entity("proc_guid", subject)
+        subject_uuid = _reference_uuid(subject)
+        if subject_uuid:
+            cached = SUBJECT_CACHE.get(subject_uuid)
+            if cached and cached.get("entity"):
+                return cached["entity"]
+            return self._entity("proc_guid", subject_uuid)
         entity = self._entity_from_object(subject)
         if entity:
             return entity
-        subject_uuid = _first(raw, "subject_uuid", "subjectUuid", "subjectId", "subject")
+        subject_uuid = _first(raw, "subject_uuid", "subjectUuid", "subjectId")
         if isinstance(subject_uuid, (str, int)):
             cached = SUBJECT_CACHE.get(str(subject_uuid))
             if cached and cached.get("entity"):
@@ -144,14 +173,18 @@ class _DarpaTA1Parser(ABC):
 
     def object_entity(self, raw: dict[str, Any]) -> str | None:
         direct_path = _first(raw, "predicateObjectPath", "predicateObject2Path", "path", "name")
-        if isinstance(direct_path, str) and direct_path.strip():
+        if _is_path_like(direct_path):
             normalized_path = direct_path.strip()
-            if normalized_path.startswith("/"):
-                return self._entity("file", normalized_path)
+            return self._entity("file", normalized_path)
         for key in ("predicateObject", "predicateObject2", "object"):
             candidate = _unwrap_scalar(raw.get(key))
             if isinstance(candidate, str):
                 cached = OBJECT_CACHE.get(candidate) or SUBJECT_CACHE.get(candidate)
+                if cached and cached.get("entity"):
+                    return cached["entity"]
+            candidate_uuid = _reference_uuid(candidate)
+            if candidate_uuid:
+                cached = OBJECT_CACHE.get(candidate_uuid) or SUBJECT_CACHE.get(candidate_uuid)
                 if cached and cached.get("entity"):
                     return cached["entity"]
             entity = self._entity_from_object(raw.get(key))
@@ -457,15 +490,15 @@ class DarpaTCAdapter(BaseCDRAdapter):
             mapped["event_type"] = normalize_text(
                 payload.get("typeName") or payload.get("eventType") or payload.get("type") or payload.get("datum") or "darpa_event"
             )
-        subject_value = _unwrap_scalar(payload.get("subject"))
-        if isinstance(subject_value, str):
-            cached = SUBJECT_CACHE.get(subject_value)
+        subject_uuid = _reference_uuid(payload.get("subject"))
+        if subject_uuid:
+            cached = SUBJECT_CACHE.get(subject_uuid)
             if cached:
                 mapped.setdefault("Image", cached.get("Image"))
                 mapped.setdefault("CommandLine", cached.get("CommandLine"))
-        object_value = _unwrap_scalar(payload.get("predicateObject"))
-        if isinstance(object_value, str):
-            cached_obj = OBJECT_CACHE.get(object_value) or SUBJECT_CACHE.get(object_value)
+        object_uuid = _reference_uuid(payload.get("predicateObject"))
+        if object_uuid:
+            cached_obj = OBJECT_CACHE.get(object_uuid) or SUBJECT_CACHE.get(object_uuid)
             if cached_obj:
                 mapped.setdefault("TargetImage", cached_obj.get("Image"))
                 if not mapped.get("Image") and relation == "execute":

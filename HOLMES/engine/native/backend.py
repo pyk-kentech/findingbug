@@ -18,6 +18,8 @@ class NativeEngineBackend(Protocol):
 
     available: bool
     name: str
+    graph_write_primary_available: bool
+    graph_query_primary_available: bool
 
     def process_events(self, events: list[Event]) -> bool:
         ...
@@ -32,6 +34,12 @@ class NativeEngineBackend(Protocol):
         ...
 
     def record_graph_payloads(self, payloads: list[dict]) -> None:
+        ...
+
+    def apply_graph_payloads(self, payloads: list[dict]) -> list[dict | None]:
+        ...
+
+    def apply_graph_payloads_compact(self, payloads: list[dict]) -> list[dict | None]:
         ...
 
     def flush(self) -> None:
@@ -56,6 +64,27 @@ class NativeEngineBackend(Protocol):
         ...
 
     def graph_current_version_node(self, entity_id: str) -> str | None:
+        ...
+
+    def graph_has_path(self, src: str, dst: str) -> bool | None:
+        ...
+
+    def graph_shortest_path_len(self, src: str, dst: str) -> int | None:
+        ...
+
+    def graph_ac_min_size(self, src: str, dst: str) -> int | None:
+        ...
+
+    def graph_path_factor(self, src: str, dst: str) -> float | None:
+        ...
+
+    def graph_dependency_strength(self, src: str, dst: str) -> float | None:
+        ...
+
+    def graph_path_factors(self, pairs: list[tuple[str, str]]) -> list[float | None]:
+        ...
+
+    def graph_ancestor_stats(self) -> tuple[int, int, bool]:
         ...
 
     def graph_prune_preview(
@@ -106,6 +135,8 @@ class NativeEngineBackend(Protocol):
 class NoopNativeBackend:
     available = False
     name = "python"
+    graph_write_primary_available = False
+    graph_query_primary_available = False
     graph_record_payload_encode_time_seconds = 0.0
     graph_record_ffi_call_time_seconds = 0.0
     graph_record_event_count = 0
@@ -125,6 +156,12 @@ class NoopNativeBackend:
 
     def record_graph_payloads(self, payloads: list[dict]) -> None:
         return None
+
+    def apply_graph_payloads(self, payloads: list[dict]) -> list[dict | None]:
+        return [None for _payload in payloads]
+
+    def apply_graph_payloads_compact(self, payloads: list[dict]) -> list[dict | None]:
+        return self.apply_graph_payloads(payloads)
 
     def flush(self) -> None:
         return None
@@ -149,6 +186,27 @@ class NoopNativeBackend:
 
     def graph_current_version_node(self, entity_id: str) -> str | None:
         return None
+
+    def graph_has_path(self, src: str, dst: str) -> bool | None:
+        return None
+
+    def graph_shortest_path_len(self, src: str, dst: str) -> int | None:
+        return None
+
+    def graph_ac_min_size(self, src: str, dst: str) -> int | None:
+        return None
+
+    def graph_path_factor(self, src: str, dst: str) -> float | None:
+        return None
+
+    def graph_dependency_strength(self, src: str, dst: str) -> float | None:
+        return None
+
+    def graph_path_factors(self, pairs: list[tuple[str, str]]) -> list[float | None]:
+        return [None for _pair in pairs]
+
+    def graph_ancestor_stats(self) -> tuple[int, int, bool]:
+        return (0, 0, False)
 
     def graph_prune_preview(
         self,
@@ -208,10 +266,54 @@ class RustNativeBackend:
     def __init__(self, module) -> None:
         self._module = module
         self._engine = module.NativeBatchEngine()
+        self.graph_write_primary_available = self._probe_graph_write_primary_available()
+        self.graph_query_primary_available = self._probe_graph_query_primary_available()
         self.graph_record_payload_encode_time_seconds = 0.0
         self.graph_record_ffi_call_time_seconds = 0.0
         self.graph_record_event_count = 0
         self.graph_record_ffi_call_count = 0
+
+    def _probe_graph_write_primary_available(self) -> bool:
+        if not hasattr(self._engine, "apply_graph_payloads"):
+            return False
+        probe = {
+            "event_id": "__probe__",
+            "ts": None,
+            "event_type": "proc_to_file",
+            "subject": "proc:__probe__",
+            "object": "file:__probe__",
+            "bytes_transferred": None,
+            "event_type_lower": "proc_to_file",
+            "subject_state_change": False,
+            "object_state_change": False,
+            "is_memory_object": False,
+            "semantic_relations": [],
+        }
+        try:
+            result = list(self._engine.apply_graph_payloads([probe]))
+        except Exception:
+            return False
+        finally:
+            try:
+                self._engine.reset_graph()
+            except Exception:
+                pass
+        if not result or not isinstance(result[0], dict):
+            return False
+        first = result[0]
+        return isinstance(first.get("created_edges"), list) and isinstance(first.get("created_version_nodes"), list)
+
+    def _probe_graph_query_primary_available(self) -> bool:
+        required = (
+            "graph_has_path",
+            "graph_shortest_path_len",
+            "graph_ac_min_size",
+            "graph_path_factor",
+            "graph_dependency_strength",
+            "graph_path_factors",
+            "graph_ancestor_stats",
+        )
+        return all(hasattr(self._engine, name) for name in required)
 
     @staticmethod
     def _event_to_payload(event: Event) -> dict:
@@ -264,6 +366,36 @@ class RustNativeBackend:
         self.graph_record_ffi_call_time_seconds += time.perf_counter() - ffi_started
         self.graph_record_event_count += len(payloads)
 
+    def apply_graph_payloads(self, payloads: list[dict]) -> list[dict | None]:
+        if not payloads:
+            return []
+        payload_started = time.perf_counter()
+        self.graph_record_payload_encode_time_seconds += time.perf_counter() - payload_started
+        ffi_started = time.perf_counter()
+        self.graph_record_ffi_call_count += 1
+        try:
+            results = self._engine.apply_graph_payloads(payloads)
+        except AttributeError:
+            self.record_graph_payloads(payloads)
+            return [None for _payload in payloads]
+        self.graph_record_ffi_call_time_seconds += time.perf_counter() - ffi_started
+        self.graph_record_event_count += len(payloads)
+        return list(results)
+
+    def apply_graph_payloads_compact(self, payloads: list[dict]) -> list[dict | None]:
+        if not payloads:
+            return []
+        if not hasattr(self._engine, "apply_graph_payloads_compact"):
+            return self.apply_graph_payloads(payloads)
+        payload_started = time.perf_counter()
+        self.graph_record_payload_encode_time_seconds += time.perf_counter() - payload_started
+        ffi_started = time.perf_counter()
+        self.graph_record_ffi_call_count += 1
+        results = self._engine.apply_graph_payloads_compact(payloads)
+        self.graph_record_ffi_call_time_seconds += time.perf_counter() - ffi_started
+        self.graph_record_event_count += len(payloads)
+        return list(results)
+
     def flush(self) -> None:
         self._engine.flush()
 
@@ -287,6 +419,31 @@ class RustNativeBackend:
 
     def graph_current_version_node(self, entity_id: str) -> str | None:
         return self._engine.graph_current_version_node(entity_id)
+
+    def graph_has_path(self, src: str, dst: str) -> bool | None:
+        return bool(self._engine.graph_has_path(src, dst))
+
+    def graph_shortest_path_len(self, src: str, dst: str) -> int | None:
+        value = self._engine.graph_shortest_path_len(src, dst)
+        return None if value is None else int(value)
+
+    def graph_ac_min_size(self, src: str, dst: str) -> int | None:
+        value = self._engine.graph_ac_min_size(src, dst)
+        return None if value is None else int(value)
+
+    def graph_path_factor(self, src: str, dst: str) -> float | None:
+        value = self._engine.graph_path_factor(src, dst)
+        return None if value is None else float(value)
+
+    def graph_dependency_strength(self, src: str, dst: str) -> float | None:
+        return float(self._engine.graph_dependency_strength(src, dst))
+
+    def graph_path_factors(self, pairs: list[tuple[str, str]]) -> list[float | None]:
+        return [None if value is None else float(value) for value in self._engine.graph_path_factors(pairs)]
+
+    def graph_ancestor_stats(self) -> tuple[int, int, bool]:
+        entries, min_dist_entries, on_demand = self._engine.graph_ancestor_stats()
+        return (int(entries), int(min_dist_entries), bool(on_demand))
 
     def graph_prune_preview(
         self,

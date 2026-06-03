@@ -86,33 +86,49 @@ class TaintTracker:
             if observed is not None:
                 self.state.version_last_tainted_ts[version_node] = observed
 
-    def on_graph_event(self, event: Event, node_info: dict[str, str] | None) -> None:
-        if not node_info or not event.subject or not event.object:
-            return
-        subject_node = node_info.get("subject_node_id")
-        object_node = node_info.get("object_node_id")
-
-        # Preserve taint across version transitions for both endpoints.
-        for entity, current_node in ((event.subject, subject_node), (event.object, object_node)):
-            if self.is_tainted_entity(entity):
-                self.mark_entity_tainted(entity, current_node, event.ts)
-
+    @staticmethod
+    def _raw_semantic_relations(event: Event) -> tuple[tuple[str, str, str], ...]:
         raw = event.raw if isinstance(event.raw, dict) else {}
         cdr = raw.get("cdr")
-        relations = cdr.get("semantic_relations") if isinstance(cdr, dict) else None
+        relations = (
+            cdr.get("semantic_relations")
+            if isinstance(cdr, dict)
+            else raw.get("semantic_relations")
+        )
         if not isinstance(relations, list):
-            return
+            return ()
+        out: list[tuple[str, str, str]] = []
         for item in relations:
             if not isinstance(item, dict):
                 continue
-            relation = str(item.get("relation") or "").strip().lower()
+            relation = item.get("relation")
             src = item.get("src")
             dst = item.get("dst")
-            if not isinstance(src, str) or not isinstance(dst, str):
-                continue
-            if relation in self.FORWARD_PROPAGATION and self.is_tainted_entity(src):
+            if isinstance(relation, str) and isinstance(src, str) and isinstance(dst, str):
+                out.append((relation.strip().lower(), src, dst))
+        return tuple(out)
+
+    def on_graph_event(self, event: Event, node_info: dict[str, str] | None) -> None:
+        if not node_info or not event.subject or not event.object:
+            return
+        if not self.state.tainted_entities:
+            return
+        subject_node = node_info.get("subject_node_id")
+        object_node = node_info.get("object_node_id")
+        tainted_entities = self.state.tainted_entities
+
+        # Preserve taint across version transitions for both endpoints.
+        for entity, current_node in ((event.subject, subject_node), (event.object, object_node)):
+            if entity in tainted_entities:
+                self.mark_entity_tainted(entity, current_node, event.ts)
+
+        semantic_relations = event.semantic_relations
+        if not semantic_relations or event.is_memory_object:
+            semantic_relations = self._raw_semantic_relations(event) or semantic_relations
+        for relation, src, dst in semantic_relations:
+            if relation in self.FORWARD_PROPAGATION and src in tainted_entities:
                 self.mark_entity_tainted(dst, self.graph.current_version_node(dst), event.ts)
-            if relation in self.REVERSE_PROPAGATION and self.is_tainted_entity(dst):
+            if relation in self.REVERSE_PROPAGATION and dst in tainted_entities:
                 self.mark_entity_tainted(src, self.graph.current_version_node(src), event.ts)
 
     def mark_initial_compromise(self, match: TTPMatch, rule: Rule | None) -> None:

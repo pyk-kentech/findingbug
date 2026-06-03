@@ -43,7 +43,7 @@ class Rule:
     target_types: list[str] = field(default_factory=list)
     prerequisites: list[RulePrerequisite] = field(default_factory=list)
     prerequisite_ast: dict[str, Any] | None = None
-    event_predicate: dict[str, str] | None = None
+    event_predicate: dict[str, Any] | None = None
     match_logic: dict[str, Any] | None = None
     entity_bindings: list[dict[str, Any]] = field(default_factory=list)
     severity: float = 1.0
@@ -53,6 +53,7 @@ class Rule:
     tactic: str | None = None
     technique: str | None = None
     bypass_benign_filter: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -104,19 +105,27 @@ def _ensure_prerequisites(value: Any) -> list[RulePrerequisite]:
     return result
 
 
-def _ensure_event_predicate(value: Any) -> dict[str, str] | None:
+def _ensure_event_predicate(value: Any) -> dict[str, Any] | None:
     if value is None:
         return None
     if not isinstance(value, dict):
         raise RuleValidationError("event_predicate must be a mapping")
     if len(value) != 1:
-        raise RuleValidationError("event_predicate supports exactly one key: op or event_type")
+        raise RuleValidationError("event_predicate supports exactly one key: op, event_type, or event_types")
 
     key = next(iter(value.keys()))
-    if key not in {"op", "event_type"}:
-        raise RuleValidationError("event_predicate supports exactly one key: op or event_type")
+    if key not in {"op", "event_type", "event_types"}:
+        raise RuleValidationError("event_predicate supports exactly one key: op, event_type, or event_types")
 
     predicate_value = value.get(key)
+    if key == "event_types":
+        if (
+            not isinstance(predicate_value, list)
+            or not predicate_value
+            or any(not isinstance(item, str) or not item for item in predicate_value)
+        ):
+            raise RuleValidationError("event_predicate.event_types must be a non-empty list[str]")
+        return {key: list(predicate_value)}
     if not isinstance(predicate_value, str) or not predicate_value:
         raise RuleValidationError(f"event_predicate.{key} must be a non-empty string")
     return {key: predicate_value}
@@ -200,6 +209,14 @@ def _ensure_bool(name: str, value: Any, default: bool = False) -> bool:
     if not isinstance(value, bool):
         raise RuleValidationError(f"{name} must be a bool")
     return value
+
+
+def _ensure_metadata(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise RuleValidationError("metadata must be a mapping")
+    return dict(value)
 
 
 def infer_rule_stage(rule: Rule) -> int:
@@ -302,6 +319,7 @@ def _build_rule_from_yaml_item(item: dict[str, Any], idx: int) -> Rule:
         tactic=_ensure_optional_str("tactic", item.get("tactic")),
         technique=_ensure_optional_str("technique", item.get("technique")),
         bypass_benign_filter=_ensure_bool(f"rules[{idx}].bypass_benign_filter", item.get("bypass_benign_filter")),
+        metadata=_ensure_metadata(item.get("metadata")),
     )
 
 
@@ -350,6 +368,7 @@ def _build_rule_from_json_item(item: dict[str, Any], idx: int) -> Rule:
         tactic=_ensure_optional_str("tactic", item.get("tactic")),
         technique=_ensure_optional_str("technique", item.get("technique")),
         bypass_benign_filter=_ensure_bool(f"rules[{idx}].bypass_benign_filter", item.get("bypass_benign_filter")),
+        metadata=_ensure_metadata(item.get("metadata")),
     )
 
 

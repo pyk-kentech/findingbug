@@ -5,6 +5,8 @@ rules:
     stage: 1
     severity: 7
     cvss: 7.5
+    event_predicate:
+      event_type: event_write
     prerequisites: []
     match_logic:
       engine: sigma
@@ -56,6 +58,8 @@ rules:
     stage: 1
     severity: 8
     cvss: 8.5
+    event_predicate:
+      event_type: event_execute
     prerequisites: []
     match_logic:
       engine: sigma
@@ -71,7 +75,11 @@ rules:
               count: 1
               selectors:
                 - sel_nginx
+                - sel_nginx_cmd
+                - sel_nginx_target
                 - sel_firefox
+                - sel_firefox_cmd
+                - sel_firefox_target
       selectors:
         rel_execute:
           type: object
@@ -91,11 +99,47 @@ rules:
               value:
                 type: literal
                 value: "nginx"
+        sel_nginx_cmd:
+          type: object
+          items:
+            - type: field_match
+              field: CommandLine
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "nginx"
+        sel_nginx_target:
+          type: object
+          items:
+            - type: field_match
+              field: TargetImage
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "nginx"
         sel_firefox:
           type: object
           items:
             - type: field_match
               field: Image
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "firefox"
+        sel_firefox_cmd:
+          type: object
+          items:
+            - type: field_match
+              field: CommandLine
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "firefox"
+        sel_firefox_target:
+          type: object
+          items:
+            - type: field_match
+              field: TargetImage
               modifiers: ["contains"]
               value:
                 type: literal
@@ -107,6 +151,8 @@ rules:
     stage: 2
     severity: 7
     cvss: 7.0
+    event_predicate:
+      event_type: event_execute
     prerequisites:
       - shared_entity
       - graph_path
@@ -163,6 +209,10 @@ rules:
     severity: 9
     cvss: 9.0
     bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_execute
+        - event_clone
     prerequisites:
       - shared_entity
       - graph_path
@@ -175,14 +225,23 @@ rules:
           type: logical
           operator: AND
           operands:
-            - type: selector_ref
-              selector: rel_execute
+            - type: logical
+              operator: OR
+              operands:
+                - type: selector_ref
+                  selector: rel_execute
+                - type: selector_ref
+                  selector: rel_spawn
             - type: selector_group
               quantifier: COUNT
               count: 1
               selectors:
+                - sel_sudo_image
                 - sel_sudo
+                - sel_sudo_target
+                - sel_su_image
                 - sel_su
+                - sel_su_target
       selectors:
         rel_execute:
           type: object
@@ -193,6 +252,24 @@ rules:
               value:
                 type: literal
                 value: "execute"
+        rel_spawn:
+          type: object
+          items:
+            - type: field_match
+              field: cdr.semantic_relations
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "spawn"
+        sel_sudo_image:
+          type: object
+          items:
+            - type: field_match
+              field: Image
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "sudo"
         sel_sudo:
           type: object
           items:
@@ -202,6 +279,24 @@ rules:
               value:
                 type: literal
                 value: "sudo"
+        sel_sudo_target:
+          type: object
+          items:
+            - type: field_match
+              field: TargetImage
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "sudo"
+        sel_su_image:
+          type: object
+          items:
+            - type: field_match
+              field: Image
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "su"
         sel_su:
           type: object
           items:
@@ -211,6 +306,15 @@ rules:
               value:
                 type: literal
                 value: " su "
+        sel_su_target:
+          type: object
+          items:
+            - type: field_match
+              field: TargetImage
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "su"
 
   - rule_id: DARPA_PRIV_ESC_MEM_EXEC
     name: "DARPA E3 executable memory permission change"
@@ -219,6 +323,8 @@ rules:
     severity: 9
     cvss: 9.5
     bypass_benign_filter: true
+    event_predicate:
+      event_type: event_mmap
     prerequisites:
       - shared_entity
       - graph_path
@@ -233,8 +339,19 @@ rules:
           operands:
             - type: selector_ref
               selector: rel_mem_exec
-            - type: selector_ref
-              selector: sel_mem
+            - type: logical
+              operator: OR
+              operands:
+                - type: selector_ref
+                  selector: sel_mem
+                - type: selector_ref
+                  selector: sel_theia_mmap
+            - type: selector_group
+              quantifier: COUNT
+              count: 1
+              selectors:
+                - sel_suspicious_image
+                - sel_suspicious_cmd
       selectors:
         rel_mem_exec:
           type: object
@@ -254,6 +371,32 @@ rules:
               value:
                 type: literal
                 value: "mem:"
+        sel_theia_mmap:
+          type: object
+          items:
+            - type: field_match
+              field: event_type
+              value:
+                type: literal
+                value: "event_mmap"
+        sel_suspicious_image:
+          type: object
+          items:
+            - type: field_match
+              field: Image
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(sudo|sshd)"
+        sel_suspicious_cmd:
+          type: object
+          items:
+            - type: field_match
+              field: CommandLine
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(sudo|sshd)"
 
   - rule_id: DARPA_RECON_SHADOW_READ
     name: "DARPA E3 /etc/shadow access"
@@ -261,6 +404,8 @@ rules:
     stage: 3
     severity: 8
     cvss: 8.0
+    event_predicate:
+      event_type: event_read
     prerequisites:
       - shared_entity
       - graph_path
@@ -303,6 +448,8 @@ rules:
     stage: 3
     severity: 8
     cvss: 8.0
+    event_predicate:
+      event_type: event_read
     prerequisites:
       - shared_entity
       - graph_path
@@ -341,11 +488,13 @@ rules:
 
   - rule_id: DARPA_EXFIL_REMOTE_CONNECT
     name: "DARPA E3 suspicious outbound connection"
-    apt_stage: "Exfiltration"
-    stage: 6
+    apt_stage: "Establish Foothold"
+    stage: 2
     severity: 9
     cvss: 9.0
     bypass_benign_filter: true
+    event_predicate:
+      event_type: event_connect
     prerequisites:
       - shared_entity
       - graph_path
@@ -362,6 +511,11 @@ rules:
               selector: rel_connect
             - type: selector_ref
               selector: sel_ip
+            - type: logical
+              operator: NOT
+              operands:
+                - type: selector_ref
+                  selector: sel_ip_na
       selectors:
         rel_connect:
           type: object
@@ -381,3 +535,908 @@ rules:
               value:
                 type: literal
                 value: "ip:"
+        sel_ip_na:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              value:
+                type: literal
+                value: "ip:NA"
+
+  - rule_id: DARPA_THEIA_FIREFOX_LARGE_SEND_EXFIL
+    name: "DARPA THEIA Firefox large outbound send"
+    apt_stage: "Exfiltration"
+    stage: 6
+    severity: 9
+    cvss: 9.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_type: event_sendto
+    prerequisites:
+      - shared_entity
+      - graph_path
+      - type: path_factor
+        max_path_factor: 4
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_sendto
+            - type: selector_ref
+              selector: sel_ip
+            - type: logical
+              operator: NOT
+              operands:
+                - type: selector_ref
+                  selector: sel_ip_na
+            - type: selector_group
+              quantifier: COUNT
+              count: 1
+              selectors:
+                - sel_firefox_image
+                - sel_firefox_cmd
+            - type: selector_ref
+              selector: sel_large_bytes
+      selectors:
+        sel_sendto:
+          type: object
+          items:
+            - type: field_match
+              field: event_type
+              value:
+                type: literal
+                value: "event_sendto"
+        sel_ip:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "ip:"
+        sel_ip_na:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              value:
+                type: literal
+                value: "ip:NA"
+        sel_firefox_image:
+          type: object
+          items:
+            - type: field_match
+              field: Image
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "firefox"
+        sel_firefox_cmd:
+          type: object
+          items:
+            - type: field_match
+              field: CommandLine
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "firefox"
+        sel_large_bytes:
+          type: object
+          items:
+            - type: field_match
+              field: bytes_transferred
+              modifiers: ["gte"]
+              value:
+                type: literal
+                value: 1000
+
+  - rule_id: DARPA_FIVEDIRECTIONS_ATTACK_DOCUMENT_ACCESS
+    name: "DARPA FiveDirections attack document or dropper access"
+    apt_stage: "Initial Compromise"
+    stage: 1
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_open
+        - event_read
+        - event_write
+        - event_close
+        - event_check_file_attributes
+        - event_modify_file_attributes
+        - event_rename
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_fivedirections
+            - type: selector_ref
+              selector: sel_attack_artifact
+      selectors:
+        sel_fivedirections:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "fivedirections"
+        sel_attack_artifact:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(Missledefence\\.doc|trains\\.docx|Covert\\.xlsx|BoviaBenefitsOE\\.xlsm|update\\.ps1|powercat|HJAUWL01)"
+
+  - rule_id: DARPA_CADETS_STAGED_PAYLOAD_OR_WEBMIRROR
+    name: "DARPA CADETS staged payload or mirrored-site artifact"
+    apt_stage: "Initial Compromise"
+    stage: 1
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_create_object
+        - event_open
+        - event_read
+        - event_write
+        - event_close
+        - event_modify_file_attributes
+        - event_unlink
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: selector_ref
+          selector: sel_cadets_artifact
+      selectors:
+        sel_cadets_artifact:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(/tmp/vUGefai|/data/ufs/tmp/vUGefai|tmux-1002|/usr/home/user/eraseme|/home/user/eraseme|www\\.tourism\\.gov\\.pk|www\\.samhsa\\.gov)"
+
+  - rule_id: DARPA_CADETS_CALLBACK_IP
+    name: "DARPA CADETS observed callback or external transfer IP"
+    apt_stage: "Establish Foothold"
+    stage: 2
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_connect
+        - event_read
+        - event_write
+        - event_sendto
+        - event_recvfrom
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: selector_ref
+          selector: sel_cadets_ip
+      selectors:
+        sel_cadets_ip:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(62\\.83\\.155\\.175|53\\.158\\.101\\.118|192\\.113\\.144\\.28|81\\.49\\.200\\.166|78\\.205\\.235\\.65|200\\.36\\.109\\.214)"
+
+  - rule_id: DARPA_CLEARSCOPE_PHISHING_CREDENTIAL_ARTIFACT
+    name: "DARPA ClearScope phishing credential or account artifact"
+    apt_stage: "Initial Compromise"
+    stage: 1
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_open
+        - event_read
+        - event_write
+        - event_close
+        - event_modify_file_attributes
+        - event_check_file_attributes
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_clearscope
+            - type: selector_ref
+              selector: sel_phishing_artifact
+      selectors:
+        sel_clearscope:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "clearscope"
+        sel_phishing_artifact:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(bob@bovia\\.com|www\\.nasa\\.ng|www\\.foo1\\.com)"
+
+  - rule_id: DARPA_CLEARSCOPE_PHISHING_CALLBACK_IP
+    name: "DARPA ClearScope phishing credential submission IP"
+    apt_stage: "Exfiltration"
+    stage: 6
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_connect
+        - event_sendto
+        - event_recvfrom
+        - event_read
+        - event_write
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_clearscope
+            - type: selector_ref
+              selector: sel_phishing_ip
+      selectors:
+        sel_clearscope:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "clearscope"
+        sel_phishing_ip:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(208\\.75\\.117\\.3|208\\.75\\.117\\.2)"
+
+  - rule_id: DARPA_CLEARSCOPE_ANDROID_FIREFOX_DRAKON_ARTIFACT
+    name: "DARPA ClearScope Android Firefox Drakon artifact"
+    apt_stage: "Initial Compromise"
+    stage: 1
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_open
+        - event_read
+        - event_write
+        - event_close
+        - event_execute
+        - event_modify_file_attributes
+        - event_check_file_attributes
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_clearscope
+            - type: selector_group
+              quantifier: COUNT
+              count: 1
+              selectors:
+                - sel_object
+                - sel_image
+                - sel_cmd
+                - sel_target
+      selectors:
+        sel_clearscope:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "clearscope"
+        sel_object:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(org\\.mozilla\\.fennec_firefox_dev|shared_files|shared_lib|csb\\.tracee|tmp18d17sn1)"
+        sel_image:
+          type: object
+          items:
+            - type: field_match
+              field: Image
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(org\\.mozilla\\.fennec_firefox_dev|shared_files|shared_lib|csb\\.tracee|tmp18d17sn1)"
+        sel_cmd:
+          type: object
+          items:
+            - type: field_match
+              field: CommandLine
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(org\\.mozilla\\.fennec_firefox_dev|shared_files|shared_lib|csb\\.tracee|tmp18d17sn1)"
+        sel_target:
+          type: object
+          items:
+            - type: field_match
+              field: TargetImage
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(org\\.mozilla\\.fennec_firefox_dev|shared_files|shared_lib|csb\\.tracee|tmp18d17sn1)"
+
+  - rule_id: DARPA_CLEARSCOPE_DRAKON_CALLBACK_IP
+    name: "DARPA ClearScope Android Drakon callback IP"
+    apt_stage: "Establish Foothold"
+    stage: 2
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_connect
+        - event_sendto
+        - event_recvfrom
+        - event_read
+        - event_write
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_clearscope
+            - type: selector_ref
+              selector: sel_drakon_ip
+      selectors:
+        sel_clearscope:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "clearscope"
+        sel_drakon_ip:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(140\\.57\\.183\\.17|166\\.199\\.230\\.185|111\\.82\\.111\\.27)"
+
+  - rule_id: DARPA_FIVEDIRECTIONS_WINDOWS_SHELL_OR_SCRIPT_EXEC
+    name: "DARPA FiveDirections Windows shell or script execution"
+    apt_stage: "Establish Foothold"
+    stage: 2
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_type: event_execute
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_fivedirections
+            - type: selector_group
+              quantifier: COUNT
+              count: 1
+              selectors:
+                - sel_shell_image
+                - sel_shell_cmd
+                - sel_shell_target
+                - sel_shell_object
+      selectors:
+        sel_fivedirections:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "fivedirections"
+        sel_shell_image:
+          type: object
+          items:
+            - type: field_match
+              field: Image
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(powershell|cmd\\.exe|tcexec|portscan|powercat|update\\.ps1)"
+        sel_shell_cmd:
+          type: object
+          items:
+            - type: field_match
+              field: CommandLine
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(powershell|cmd\\.exe|tcexec|portscan|powercat|update\\.ps1)"
+        sel_shell_target:
+          type: object
+          items:
+            - type: field_match
+              field: TargetImage
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(powershell|cmd\\.exe|tcexec|portscan|powercat|update\\.ps1)"
+        sel_shell_object:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(powershell|cmd\\.exe|tcexec|portscan|powercat|update\\.ps1)"
+
+  - rule_id: DARPA_FIVEDIRECTIONS_HOSTS_RECON
+    name: "DARPA FiveDirections hosts file access"
+    apt_stage: "Internal Recon"
+    stage: 3
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_open
+        - event_read
+        - event_write
+        - event_check_file_attributes
+        - event_modify_file_attributes
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_fivedirections
+            - type: selector_ref
+              selector: sel_hosts_file
+      selectors:
+        sel_fivedirections:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "fivedirections"
+        sel_hosts_file:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(\\\\|/|:)hosts$|/etc/hosts$"
+
+  - rule_id: DARPA_TRACE_STAGED_PAYLOAD_FILE
+    name: "DARPA TRACE staged payload file"
+    apt_stage: "Initial Compromise"
+    stage: 1
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_create_object
+        - event_write
+        - event_open
+        - event_read
+        - event_close
+        - event_unlink
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_trace
+            - type: selector_ref
+              selector: sel_trace_payload
+      selectors:
+        sel_trace:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "trace"
+        sel_trace_payload:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(/tmp/ztmp|/var/log/xtmp|/dev/shm/org\\.chromium\\.xtmp|/home/admin/Desktop/tcexec)"
+
+  - rule_id: DARPA_TRACE_TCE_EXEC
+    name: "DARPA TRACE tcexec execution"
+    apt_stage: "Establish Foothold"
+    stage: 2
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_execute
+        - event_loadlibrary
+        - event_open
+        - event_mmap
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_trace
+            - type: selector_group
+              quantifier: COUNT
+              count: 1
+              selectors:
+                - sel_cmd
+                - sel_image
+                - sel_object
+      selectors:
+        sel_trace:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "trace"
+        sel_cmd:
+          type: object
+          items:
+            - type: field_match
+              field: CommandLine
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "tcexec"
+        sel_image:
+          type: object
+          items:
+            - type: field_match
+              field: Image
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "tcexec"
+        sel_object:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "tcexec"
+
+  - rule_id: DARPA_TRACE_TCEXFIL_FILE
+    name: "DARPA TRACE tcexfil write"
+    apt_stage: "Exfiltration"
+    stage: 6
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_create_object
+        - event_write
+        - event_close
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_trace
+            - type: selector_ref
+              selector: sel_tcexfil
+      selectors:
+        sel_trace:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "trace"
+        sel_tcexfil:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "/tmp/tcexfil"
+
+  - rule_id: DARPA_TRACE_PORTSCAN_COMMAND
+    name: "DARPA TRACE portscan command"
+    apt_stage: "Internal Recon"
+    stage: 3
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_types:
+        - event_execute
+        - event_loadlibrary
+        - event_open
+        - event_mmap
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_trace
+            - type: selector_group
+              quantifier: COUNT
+              count: 1
+              selectors:
+                - sel_cmd
+                - sel_image
+                - sel_object
+      selectors:
+        sel_trace:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "trace"
+        sel_cmd:
+          type: object
+          items:
+            - type: field_match
+              field: CommandLine
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "portscan"
+        sel_image:
+          type: object
+          items:
+            - type: field_match
+              field: Image
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "portscan"
+        sel_object:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "portscan"
+
+  - rule_id: DARPA_FIVEDIRECTIONS_TIGHTVNC_EXEC
+    name: "DARPA FiveDirections TightVNC execution"
+    apt_stage: "Establish Foothold"
+    stage: 2
+    severity: 8
+    cvss: 8.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_type: event_execute
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_fivedirections
+            - type: selector_ref
+              selector: rel_execute
+            - type: selector_group
+              quantifier: COUNT
+              count: 1
+              selectors:
+                - sel_tightvnc_image
+                - sel_tightvnc_cmd
+                - sel_tightvnc_target
+                - sel_tightvnc_object
+      selectors:
+        sel_fivedirections:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "fivedirections"
+        rel_execute:
+          type: object
+          items:
+            - type: field_match
+              field: cdr.semantic_relations
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "execute"
+        sel_tightvnc_image:
+          type: object
+          items:
+            - type: field_match
+              field: Image
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(tightvnc|tvnserver\\.exe)"
+        sel_tightvnc_cmd:
+          type: object
+          items:
+            - type: field_match
+              field: CommandLine
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(tightvnc|tvnserver\\.exe)"
+        sel_tightvnc_target:
+          type: object
+          items:
+            - type: field_match
+              field: TargetImage
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(tightvnc|tvnserver\\.exe)"
+        sel_tightvnc_object:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["regex"]
+              value:
+                type: literal
+                value: "(?i)(tightvnc|tvnserver\\.exe)"
+
+  - rule_id: DARPA_FIVEDIRECTIONS_LARGE_OUTBOUND_SEND
+    name: "DARPA FiveDirections large outbound send"
+    apt_stage: "Exfiltration"
+    stage: 6
+    severity: 7
+    cvss: 7.0
+    bypass_benign_filter: true
+    event_predicate:
+      event_type: event_sendto
+    prerequisites: []
+    match_logic:
+      engine: sigma
+      condition:
+        compiled:
+          type: logical
+          operator: AND
+          operands:
+            - type: selector_ref
+              selector: sel_fivedirections
+            - type: selector_ref
+              selector: sel_ip
+            - type: selector_ref
+              selector: sel_large_bytes
+      selectors:
+        sel_fivedirections:
+          type: object
+          items:
+            - type: field_match
+              field: ta1_parser
+              value:
+                type: literal
+                value: "fivedirections"
+        sel_ip:
+          type: object
+          items:
+            - type: field_match
+              field: object
+              modifiers: ["contains"]
+              value:
+                type: literal
+                value: "ip:"
+        sel_large_bytes:
+          type: object
+          items:
+            - type: field_match
+              field: bytes_transferred
+              modifiers: ["gte"]
+              value:
+                type: literal
+                value: 50000

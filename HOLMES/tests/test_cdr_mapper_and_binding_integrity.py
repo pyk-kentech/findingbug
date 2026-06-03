@@ -219,3 +219,91 @@ def test_darpa_tc_trace_parser_calibrates_subject_uuid_and_cmdline():
     assert mapped["subject"] == "proc_guid:proc-trace-1"
     assert mapped["CommandLine"] == "/usr/bin/bash -c whoami"
     assert mapped["Image"] == "/usr/bin/bash"
+
+
+def test_darpa_tc_fivedirections_uses_uuid_cache_and_windows_paths():
+    adapter = DarpaTCAdapter()
+    adapter.to_cdr(
+        {
+            "datum": {
+                "Subject": {
+                    "uuid": "proc-win-1",
+                    "type": "SUBJECT_PROCESS",
+                    "cmdLine": {"string": "C:\\Windows\\System32\\cmd.exe /c whoami"},
+                }
+            },
+            "source": "SOURCE_WINDOWS_FIVEDIRECTIONS",
+        }
+    )
+
+    mapped = adapter.to_cdr(
+        {
+            "datum": {
+                "Event": {
+                    "uuid": "evt-win-1",
+                    "type": "EVENT_READ",
+                    "subject": {"UUID": "proc-win-1"},
+                    "predicateObject": {"UUID": "file-win-1"},
+                    "predicateObjectPath": {"string": "C:\\Windows\\System32\\drivers\\etc\\hosts"},
+                    "timestampNanos": 1522757793591000000,
+                }
+            },
+            "source": "SOURCE_WINDOWS_FIVEDIRECTIONS",
+        }
+    )
+
+    assert mapped["ta1_parser"] == "fivedirections"
+    assert mapped["subject"] == "proc_guid:proc-win-1"
+    assert mapped["object"] == "file:C:\\Windows\\System32\\drivers\\etc\\hosts"
+    assert mapped["CommandLine"] == "C:\\Windows\\System32\\cmd.exe /c whoami"
+    assert mapped["Image"] == "C:\\Windows\\System32\\cmd.exe"
+
+
+def test_darpa_tc_fivedirections_resolves_netflow_uuid_to_ip():
+    adapter = DarpaTCAdapter()
+    adapter.to_cdr(
+        {
+            "datum": {
+                "Subject": {
+                    "uuid": "proc-win-2",
+                    "type": "SUBJECT_PROCESS",
+                    "cmdLine": {"string": "firefox.exe"},
+                }
+            },
+            "source": "SOURCE_WINDOWS_FIVEDIRECTIONS",
+        }
+    )
+    adapter.to_cdr(
+        {
+            "datum": {
+                "NetFlowObject": {
+                    "uuid": "net-win-1",
+                    "remoteAddress": "128.55.12.10",
+                    "remotePort": 443,
+                }
+            },
+            "source": "SOURCE_WINDOWS_FIVEDIRECTIONS",
+        }
+    )
+
+    mapped = adapter.to_cdr(
+        {
+            "datum": {
+                "Event": {
+                    "uuid": "evt-win-2",
+                    "type": "EVENT_CONNECT",
+                    "subject": {"UUID": "proc-win-2"},
+                    "predicateObject": {"UUID": "net-win-1"},
+                    "timestampNanos": 1522757793591000000,
+                }
+            },
+            "source": "SOURCE_WINDOWS_FIVEDIRECTIONS",
+        }
+    )
+
+    assert mapped["subject"] == "proc_guid:proc-win-2"
+    assert mapped["object"] == "ip:128.55.12.10"
+    assert mapped["Image"] == "firefox.exe"
+    assert {"relation": "connect", "src": "proc_guid:proc-win-2", "dst": "ip:128.55.12.10"} in mapped["cdr"][
+        "semantic_relations"
+    ]

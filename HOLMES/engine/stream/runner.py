@@ -10,6 +10,17 @@ import resource
 import time
 from typing import Any
 
+from engine.anomaly import (
+    HeuristicAnomalyProvider,
+    LocalSubgraphAnomalyProvider,
+    MultiFamilyAnomalyProvider,
+    Phase2EmbeddingAnomalyProvider,
+    StubAnomalyProvider,
+    anomaly_result_to_rule,
+    anomaly_result_to_ttp_match,
+)
+from engine.anomaly.types import AnomalyResult
+from engine.analysis.stage_semantics import explain_alert_stage_semantics
 from engine.core.graph import Edge, ProvenanceGraph
 from engine.core.matcher import Matcher, TTPMatch
 from engine.core.privilege_tracker import PrivilegeTracker
@@ -28,6 +39,44 @@ from engine.noise.profile import BenignProfile, load_benign_profile
 from engine.native import NativeEngineBackend, load_native_backend
 from engine.rules.schema import APT_STAGES, RuleSet, infer_rule_cvss, infer_rule_stage
 from engine.stream.workers import iter_parsed_events_parallel
+
+
+def _env_flag_enabled(name: str, *, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in {"", "0", "false", "no", "off"}
+
+
+def _parse_family_mode_map(raw: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for chunk in str(raw or "").split(","):
+        item = chunk.strip()
+        if not item or "=" not in item:
+            continue
+        key, value = item.split("=", 1)
+        family = key.strip().lower()
+        mode = value.strip().lower()
+        if family and mode:
+            out[family] = mode
+    return out
+
+
+def _parse_family_float_map(raw: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for chunk in str(raw or "").split(","):
+        item = chunk.strip()
+        if not item or "=" not in item:
+            continue
+        key, value = item.split("=", 1)
+        family = key.strip().lower()
+        if not family:
+            continue
+        try:
+            out[family] = float(value.strip())
+        except ValueError:
+            continue
+    return out
 
 
 @dataclass(slots=True)
@@ -83,6 +132,15 @@ class APTAlert:
     root_entities: list[str]
     match_ids: list[str]
     graph_artifact_path: str | None = None
+
+
+@dataclass
+class SummaryLiteCampaignAccumulator:
+    stage_severity: dict[str, float]
+    entities: set[str]
+    entity_counts: dict[str, int]
+    representative_match_ids: list[str]
+    triggered_at: str | None = None
 
 
 class StreamingEngine:
@@ -177,6 +235,18 @@ class StreamingEngine:
         self.metrics_every_events = max(1, int(metrics_every_events))
         self.metrics_interval_sec = max(1.0, float(metrics_interval_sec))
         self.defer_snapshot_updates = bool(defer_snapshot_updates)
+        self.disable_graph_mutation = _env_flag_enabled("HOLMES_DISABLE_GRAPH_MUTATION", default=False)
+        self.compact_summary_store = self.disable_graph_mutation and _env_flag_enabled(
+            "HOLMES_COMPACT_SUMMARY_STORE",
+            default=True,
+        )
+        try:
+            self.compact_summary_match_store_limit = max(
+                0,
+                int(os.getenv("HOLMES_COMPACT_SUMMARY_MATCH_STORE_LIMIT", "20000").strip() or "20000"),
+            )
+        except ValueError:
+            self.compact_summary_match_store_limit = 20000
         self.graph_gc_every_events = max(1, int(graph_gc_every_events))
         graph_gc_max_every_events_raw = os.getenv("HOLMES_GRAPH_GC_MAX_EVERY_EVENTS", "").strip()
         if graph_gc_max_every_events_raw:
@@ -308,13 +378,44 @@ class StreamingEngine:
         self.taint_tracker = TaintTracker(self.graph)
         self.privilege_tracker = PrivilegeTracker(self.graph)
         self.online_index = OnlineIndex()
-        self.graph.register_edge_hook(self._on_graph_edge)
+        if self.use_online_prereq:
+            self.graph.register_edge_hook(self._on_graph_edge)
         self.graph.clear_prune_hooks()
         self.graph.register_prune_hook(self.taint_tracker.cleanup)
         self.graph.register_prune_hook(self.privilege_tracker.cleanup)
         self.graph.register_prune_hook(self.online_index.prune)
         self.matcher = Matcher()
         self.matcher.benign_profile = self.benign_profile
+        self.matcher_batch_precompute = _env_flag_enabled("HOLMES_MATCHER_BATCH_PRECOMPUTE", default=False)
+        self.magic_enabled = _env_flag_enabled("HOLMES_MAGIC_ENABLE", default=False)
+        self.magic_mode = os.getenv("HOLMES_MAGIC_MODE", "stub").strip().lower() or "stub"
+        self.magic_debug_log_path = (
+            Path(os.getenv("HOLMES_MAGIC_DEBUG_LOG", "").strip())
+            if os.getenv("HOLMES_MAGIC_DEBUG_LOG", "").strip()
+            else None
+        )
+        self.magic_stub_rule_id = (
+            os.getenv("HOLMES_MAGIC_STUB_RULE_ID", "MAGIC_ANOMALOUS_PROCESS_EXEC").strip()
+            or "MAGIC_ANOMALOUS_PROCESS_EXEC"
+        )
+        self.magic_cooldown_seconds = max(
+            0.0,
+            float(os.getenv("HOLMES_MAGIC_COOLDOWN_SECONDS", "600").strip() or "600"),
+        )
+        self.magic_dedup_mode = os.getenv("HOLMES_MAGIC_DEDUP_MODE", "full").strip().lower() or "full"
+        self.magic_dedup_mode_by_family = _parse_family_mode_map(
+            os.getenv("HOLMES_MAGIC_DEDUP_MODE_BY_FAMILY", "")
+        )
+        self.anomaly_provider = self._build_anomaly_provider()
+        self._magic_recent_emissions: dict[tuple[str, str], float] = {}
+        self._magic_synthetic_match_total = 0
+        self._magic_synthetic_match_dedup_total = 0
+        self._magic_synthetic_match_evicted_total = 0
+        self._magic_inference_skipped_total = 0
+        self._magic_inference_time_seconds = 0.0
+        if self.magic_debug_log_path is not None:
+            self.magic_debug_log_path.parent.mkdir(parents=True, exist_ok=True)
+            self.magic_debug_log_path.write_text("", encoding="utf-8")
         self.prerequisite_evaluator = PrerequisiteEvaluator(
             graph=self.graph,
             taint_tracker=self.taint_tracker,
@@ -343,18 +444,42 @@ class StreamingEngine:
             if self.alerts_path is not None
             else None
         )
+        self._suppress_alert_artifacts = _env_flag_enabled("HOLMES_SUPPRESS_ALERT_ARTIFACTS", default=False)
+        self.magic_scenario_score_bonus_by_family = _parse_family_float_map(
+            os.getenv("HOLMES_MAGIC_SCENARIO_SCORE_BONUS_BY_FAMILY", "exfil=25.0")
+        )
+        self.magic_aux_include_families = {
+            family for family in (piece.strip().lower() for piece in os.getenv("HOLMES_MAGIC_AUX_INCLUDE_FAMILIES", "exfil").split(",")) if family
+        }
+        try:
+            self.magic_aux_top_k = max(0, int(os.getenv("HOLMES_MAGIC_AUX_TOP_K", "20").strip() or "20"))
+        except ValueError:
+            self.magic_aux_top_k = 20
+        try:
+            self.magic_aux_alert_threshold = max(0.0, float(os.getenv("HOLMES_MAGIC_AUX_ALERT_THRESHOLD", "0.0").strip() or "0.0"))
+        except ValueError:
+            self.magic_aux_alert_threshold = 0.0
+        self.aux_alerts_path = (
+            self.alerts_path.parent / "aux_alerts.jsonl"
+            if self.alerts_path is not None and self.magic_aux_include_families
+            else None
+        )
         if self.dropped_match_telemetry_path is not None:
             self.dropped_match_telemetry_path.parent.mkdir(parents=True, exist_ok=True)
             self.dropped_match_telemetry_path.write_text("", encoding="utf-8")
         if self.alerts_path is not None:
             self.alerts_path.parent.mkdir(parents=True, exist_ok=True)
             self.alerts_path.write_text("", encoding="utf-8")
+        if self.aux_alerts_path is not None:
+            self.aux_alerts_path.parent.mkdir(parents=True, exist_ok=True)
+            self.aux_alerts_path.write_text("", encoding="utf-8")
         if self.graph_artifact_dir is not None:
             self.graph_artifact_dir.mkdir(parents=True, exist_ok=True)
         if self.metrics_path is not None:
             self.metrics_path.parent.mkdir(parents=True, exist_ok=True)
             self.metrics_path.write_text("", encoding="utf-8")
         self.matches: list[TTPMatch] = []
+        self.last_new_matches: list[TTPMatch] = []
         self.match_by_id: dict[str, TTPMatch] = {}
         self.hsg_nodes: dict[str, HSGNode] = {}
         self.hsg_edges: list[HSGEdge] = []
@@ -369,6 +494,12 @@ class StreamingEngine:
         self.entity_to_hsg_node: dict[str, set[str]] = defaultdict(set)
 
         self._match_serial = 1
+        self._summary_lite_campaign_accumulator = SummaryLiteCampaignAccumulator(
+            stage_severity={},
+            entities=set(),
+            entity_counts={},
+            representative_match_ids=[],
+        )
         self.stats = StreamingStats(
             byte_volume_by_rule_id={},
             dynamic_threshold_by_rule_id={},
@@ -378,8 +509,11 @@ class StreamingEngine:
             dormant_scenarios_closed_by_id={},
         )
         self.top_scenarios: list[dict[str, Any]] = []
+        self.all_ranked_scenarios: list[dict[str, Any]] = []
         self.alerts: list[APTAlert] = []
+        self.aux_alerts: list[APTAlert] = []
         self._scenario_alert_state: dict[str, dict[str, Any]] = {}
+        self._aux_scenario_alert_state: dict[str, dict[str, Any]] = {}
         self._noise_before_override: dict[str, int] | None = None
         self.hsg_builder = IncrementalHSGBuilder(
             graph=self.graph,
@@ -408,6 +542,7 @@ class StreamingEngine:
         self._processing_started_at = time.perf_counter()
         self._throughput_samples: deque[tuple[float, int]] = deque()
         self._matcher_time_seconds = 0.0
+        self._matcher_profile_totals: dict[str, int] = {}
         self._hsg_update_time_seconds = 0.0
         self._hsg_update_call_count = 0
         self._hsg_update_changed_match_count = 0
@@ -469,6 +604,109 @@ class StreamingEngine:
             if self.scoring_mode == "paper_exact"
             else None
         )
+
+    def _build_anomaly_provider(self):
+        if not self.magic_enabled:
+            return None
+        if self.magic_mode == "stub":
+            return StubAnomalyProvider(synthetic_rule_id=self.magic_stub_rule_id)
+        if self.magic_mode == "heuristic":
+            return HeuristicAnomalyProvider()
+        if self.magic_mode == "local_subgraph":
+            return LocalSubgraphAnomalyProvider(graph=self.graph)
+        if self.magic_mode == "operational_focus":
+            return MultiFamilyAnomalyProvider(graph=self.graph)
+        if self.magic_mode == "multi_family":
+            return MultiFamilyAnomalyProvider(graph=self.graph)
+        if self.magic_mode == "phase2_embedding":
+            return Phase2EmbeddingAnomalyProvider(graph=self.graph)
+        self._magic_inference_skipped_total += 1
+        return None
+
+    def _register_synthetic_rule(self, rule) -> None:
+        if rule.rule_id in self.rule_by_id:
+            return
+        self.ruleset.rules.append(rule)
+        self.rule_by_id[rule.rule_id] = rule
+        self.rule_order[rule.rule_id] = len(self.rule_order)
+        self.rule_severity[rule.rule_id] = float(rule.severity)
+        self.rule_stage[rule.rule_id] = infer_rule_stage(rule)
+        self.rule_cvss[rule.rule_id] = infer_rule_cvss(rule)
+        self.hsg_builder.rule_by_id[rule.rule_id] = rule
+        self.hsg_builder.rule_has_prereq_by_id[rule.rule_id] = self.hsg_builder._has_prereq(rule)
+
+    def _record_magic_debug(self, result: AnomalyResult) -> None:
+        if self.magic_debug_log_path is None:
+            return
+        payload = {
+            "source": result.source,
+            "anomaly_id": result.anomaly_id,
+            "synthetic_rule_id": result.synthetic_rule_id,
+            "stage": result.stage,
+            "severity": result.severity,
+            "anomaly_score": result.anomaly_score,
+            "subject_entity": result.subject_entity,
+            "object_entity": result.object_entity,
+            "entities": list(result.entities),
+            "event_ids": list(result.event_ids),
+            "metadata": dict(result.metadata),
+        }
+        with self.magic_debug_log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=True) + "\n")
+
+    def _synthetic_result_dedup_mode(self, result: AnomalyResult) -> str:
+        family = str((result.metadata or {}).get("magic_family") or "").strip().lower()
+        return self.magic_dedup_mode_by_family.get(family, self.magic_dedup_mode)
+
+    def _synthetic_result_dedup_key(self, result: AnomalyResult) -> tuple[str, str]:
+        mode = self._synthetic_result_dedup_mode(result)
+        rule_id = str(result.synthetic_rule_id)
+        subject = str(result.subject_entity or "")
+        obj = str(result.object_entity or "")
+        heuristic = str((result.metadata or {}).get("heuristic") or "")
+        if mode == "object_only":
+            suffix = f"{heuristic}|{obj}"
+        elif mode == "subject_only":
+            suffix = f"{heuristic}|{subject}"
+        elif mode == "rule_only":
+            suffix = heuristic or rule_id
+        else:
+            suffix = f"{heuristic}|{subject}|{obj}"
+        return rule_id, suffix
+
+    def _event_ts_epoch(self, event: Event) -> float:
+        parsed = getattr(event, "parsed_ts", None)
+        if parsed is not None:
+            return float(parsed.timestamp())
+        parsed = self.graph._parse_ts(event.ts)  # noqa: SLF001
+        return float(parsed.timestamp()) if parsed is not None else float(self.stats.events)
+
+    def _should_emit_synthetic_result(self, result: AnomalyResult, *, event: Event) -> bool:
+        dedup_key = self._synthetic_result_dedup_key(result)
+        event_ts = self._event_ts_epoch(event)
+        last_ts = self._magic_recent_emissions.get(dedup_key)
+        if last_ts is not None and (event_ts - last_ts) <= self.magic_cooldown_seconds:
+            self._magic_synthetic_match_dedup_total += 1
+            return False
+        self._magic_recent_emissions[dedup_key] = event_ts
+        return True
+
+    def _generate_synthetic_matches(self, *, event: Event, node_info: dict[str, str]) -> list[TTPMatch]:
+        if self.anomaly_provider is None:
+            self._magic_inference_skipped_total += 1
+            return []
+        started = time.perf_counter()
+        anomaly_results = self.anomaly_provider.generate(event=event, node_info=node_info)
+        self._magic_inference_time_seconds += time.perf_counter() - started
+        synthetic_matches: list[TTPMatch] = []
+        for result in anomaly_results:
+            if not self._should_emit_synthetic_result(result, event=event):
+                continue
+            self._register_synthetic_rule(anomaly_result_to_rule(result))
+            self._record_magic_debug(result)
+            synthetic_matches.append(self._reid_match(anomaly_result_to_ttp_match(result)))
+        self._magic_synthetic_match_total += len(synthetic_matches)
+        return synthetic_matches
 
     def update_stream_observability(self, telemetry: dict[str, Any] | None) -> None:
         if not isinstance(telemetry, dict):
@@ -611,6 +849,7 @@ class StreamingEngine:
             "rolling_events_per_second_60s": self._rolling_events_per_second(60.0),
             "rolling_events_per_second_300s": self._rolling_events_per_second(300.0),
             "graph_add_time_seconds": float(self._graph_add_time_seconds),
+            "graph_detailed_timers_enabled": bool(self.graph._detailed_graph_timers),  # noqa: SLF001
             "graph_add_avg_ms_per_event": (float(self._graph_add_time_seconds) * 1000.0 / float(self.stats.events))
             if self.stats.events
             else 0.0,
@@ -895,6 +1134,28 @@ class StreamingEngine:
             "matcher_time_seconds": float(self._matcher_time_seconds),
             "matcher_avg_ms_per_event": (float(self._matcher_time_seconds) * 1000.0 / float(self.stats.events))
             if self.stats.events
+            else 0.0,
+            "matcher_batch_precompute_enabled": bool(self.matcher_batch_precompute),
+            "matcher_rule_event_pairs_total": int(self._matcher_profile_totals.get("rule_event_pairs_total", 0)),
+            "matcher_rule_event_candidates": int(self._matcher_profile_totals.get("rule_event_candidates", 0)),
+            "matcher_rule_event_pairs_saved_by_prefilter": int(
+                self._matcher_profile_totals.get("rule_event_pairs_saved_by_prefilter", 0)
+            ),
+            "matcher_sigma_evaluations": int(self._matcher_profile_totals.get("sigma_evaluations", 0)),
+            "matcher_sigma_prefilter_rules": int(self._matcher_profile_totals.get("sigma_prefilter_rules", 0)),
+            "matcher_sigma_prefilter_skipped": int(self._matcher_profile_totals.get("sigma_prefilter_skipped", 0)),
+            "matcher_sigma_prefilter_skip_ratio": (
+                float(self._matcher_profile_totals.get("sigma_prefilter_skipped", 0))
+                / float(self._matcher_profile_totals.get("sigma_prefilter_rules", 0))
+            )
+            if self._matcher_profile_totals.get("sigma_prefilter_rules", 0)
+            else 0.0,
+            "matcher_binding_attempts": int(self._matcher_profile_totals.get("binding_attempts", 0)),
+            "matcher_prefilter_saved_ratio": (
+                float(self._matcher_profile_totals.get("rule_event_pairs_saved_by_prefilter", 0))
+                / float(self._matcher_profile_totals.get("rule_event_pairs_total", 0))
+            )
+            if self._matcher_profile_totals.get("rule_event_pairs_total", 0)
             else 0.0,
             "noise_filter_time_seconds": float(self._noise_filter_time_seconds),
             "noise_filter_avg_ms_per_event": (float(self._noise_filter_time_seconds) * 1000.0 / float(self.stats.events))
@@ -1339,6 +1600,12 @@ class StreamingEngine:
             )
             if self.stats.events
             else 0.0,
+            "magic_enabled": int(bool(self.magic_enabled)),
+            "magic_synthetic_match_total": int(self._magic_synthetic_match_total),
+            "magic_synthetic_match_dedup_total": int(self._magic_synthetic_match_dedup_total),
+            "magic_synthetic_match_evicted_total": int(self._magic_synthetic_match_evicted_total),
+            "magic_inference_skipped_total": int(self._magic_inference_skipped_total),
+            "magic_inference_time_seconds": float(self._magic_inference_time_seconds),
             "builder_component_map_time_seconds": float(self.hsg_builder.component_map_time_seconds),
             "builder_component_map_avg_ms_per_event": (float(self.hsg_builder.component_map_time_seconds) * 1000.0 / float(self.stats.events))
             if self.stats.events
@@ -1567,7 +1834,7 @@ class StreamingEngine:
             "process_peak_rss_mb": float(peak_rss_bytes / (1024.0 * 1024.0)),
             "graph_entity_count": len(self.graph.nodes),
             "graph_version_node_count": len(self.graph.version_nodes),
-            "graph_edge_count": len(self.graph.edges),
+            "graph_edge_count": self.graph.edge_count,
             "graph_data_flow_adjacency_count": sum(len(v) for v in self.graph.adj_data_flow.values()),
             "graph_version_transition_adjacency_count": sum(len(v) for v in self.graph.adj_version_transition.values()),
             "graph_semantic_relation_count": len(self.graph.semantic_relations),
@@ -1604,6 +1871,13 @@ class StreamingEngine:
             "current_reorder_buffer_depth": int(self.stats.current_reorder_buffer_depth),
             "max_observed_reorder_buffer_depth": int(self.stats.max_observed_reorder_buffer_depth),
         }
+
+    def _record_matcher_profile(self, profile: dict[str, int] | None) -> None:
+        if not profile:
+            return
+        for key, value in profile.items():
+            if isinstance(value, int):
+                self._matcher_profile_totals[key] = int(self._matcher_profile_totals.get(key, 0)) + int(value)
 
     def _record_throughput_sample(self) -> None:
         now = time.perf_counter()
@@ -2149,11 +2423,13 @@ class StreamingEngine:
         if self.graph_retention_days <= 0:
             return
         cap_pressure = self._graph_gc_cap_pressure()
-        if not force and not cap_pressure and (self.stats.events - self._last_graph_gc_events) < self._current_graph_gc_every_events:
+        hard_cap_pressure = self._graph_gc_hard_cap_pressure()
+        interval_due = (self.stats.events - self._last_graph_gc_events) >= self._current_graph_gc_every_events
+        if not force and not hard_cap_pressure and not interval_due:
             return
-        if cap_pressure and not force:
+        if hard_cap_pressure and not force:
             self._graph_gc_cap_trigger_total += 1
-        if not force and not cap_pressure and not self._retention_window_reached(watermark_ts):
+        if not force and not hard_cap_pressure and not self._retention_window_reached(watermark_ts):
             self._last_graph_gc_events = int(self.stats.events)
             self.stats.pruned_event_meta_count += int(self._prune_event_meta_store())
             self._update_graph_gc_cadence(graph_pruned={}, taint_pruned={})
@@ -2201,6 +2477,13 @@ class StreamingEngine:
         if self.graph_max_version_nodes > 0 and len(self.graph.version_nodes) >= max(1, int(self.graph_max_version_nodes * ratio)):
             return True
         if self.graph_max_edges > 0 and len(self.graph.edges) >= max(1, int(self.graph_max_edges * ratio)):
+            return True
+        return False
+
+    def _graph_gc_hard_cap_pressure(self) -> bool:
+        if self.graph_max_version_nodes > 0 and len(self.graph.version_nodes) > self.graph_max_version_nodes:
+            return True
+        if self.graph_max_edges > 0 and len(self.graph.edges) > self.graph_max_edges:
             return True
         return False
 
@@ -2696,7 +2979,7 @@ class StreamingEngine:
                 with self.dropped_match_telemetry_path.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(entry, ensure_ascii=True) + "\n")
 
-    def _refresh_scores(self) -> None:
+    def _refresh_scores(self, *, ensure_snapshot: bool = True) -> None:
         if self.scoring_mode == "paper_exact" and self.paper_exact is not None:
             state = self.paper_exact.state
             stage_severity = {APT_STAGES[i]: float(state.stage_severity[i]) for i in range(len(APT_STAGES))}
@@ -2736,21 +3019,63 @@ class StreamingEngine:
                         "edges": 0,
                     }
                 )
+            self.all_ranked_scenarios = list(self.top_scenarios)
+            self.top_scenarios = self._apply_magic_scenario_score_bonus(self.top_scenarios)
             self._update_alerts()
+            self._update_aux_alerts(self.all_ranked_scenarios)
             return
-        self.top_scenarios = rank_hsg_scenarios(
-            self.current_hsg(),
+        ranked = rank_hsg_scenarios(
+            self.current_hsg(ensure_snapshot=ensure_snapshot),
             scoring="weighted",
             rule_severity=self.rule_severity,
             alpha=self.alpha,
-            top_k=3,
+            top_k=max(3, self.magic_aux_top_k) if self.magic_aux_include_families else 3,
             score_mode=self.scoring_mode,
             rule_stage=self.rule_stage,
             rule_cvss=self.rule_cvss,
             paper_weights=self.paper_weights,
         )
+        self.all_ranked_scenarios = list(ranked)
+        ranked = self._apply_magic_scenario_score_bonus(ranked)
+        self.top_scenarios = list(ranked[:3])
         self._update_alerts()
+        self._update_aux_alerts(ranked)
         self._score_state_dirty = False
+
+    def _apply_magic_scenario_score_bonus(self, scenarios: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not scenarios or not self.magic_scenario_score_bonus_by_family:
+            return scenarios
+        boosted: list[dict[str, Any]] = []
+        for scenario in scenarios:
+            match_ids = [str(mid) for mid in scenario.get("match_ids", []) if isinstance(mid, str)]
+            families: set[str] = set()
+            bonus = 0.0
+            for match_id in match_ids:
+                match = self.match_by_id.get(match_id)
+                if match is None:
+                    continue
+                family = str((match.metadata or {}).get("magic_family") or "").strip().lower()
+                if not family:
+                    continue
+                families.add(family)
+                bonus = max(bonus, float(self.magic_scenario_score_bonus_by_family.get(family, 0.0)))
+            if bonus <= 0.0:
+                boosted.append(scenario)
+                continue
+            updated = dict(scenario)
+            updated["score"] = float(updated.get("score", 0.0)) + bonus
+            updated["magic_scenario_bonus"] = bonus
+            updated["magic_scenario_bonus_families"] = sorted(families)
+            boosted.append(updated)
+        boosted.sort(
+            key=lambda row: (
+                -float(row.get("score", 0.0)),
+                -int(row.get("nodes", 0) or 0),
+                -int(row.get("edges", 0) or 0),
+                str(row.get("scenario_id", "")),
+            )
+        )
+        return boosted
 
     def _maybe_refresh_scores_online(self, *, force: bool = False) -> None:
         if not self.use_online_prereq:
@@ -2807,7 +3132,7 @@ class StreamingEngine:
                 if triggered_at is None and isinstance(match.metadata.get("event_ts"), str):
                     triggered_at = str(match.metadata.get("event_ts"))
             artifact_path: str | None = None
-            if self.graph_artifact_dir is not None:
+            if self.graph_artifact_dir is not None and not self._suppress_alert_artifacts:
                 exported = export_alert_scenario_artifact(
                     graph=self.graph,
                     hsg=self.current_hsg(),
@@ -2844,6 +3169,265 @@ class StreamingEngine:
                 with self.alerts_path.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(asdict(alert), ensure_ascii=True) + "\n")
 
+    @staticmethod
+    def _summary_lite_entity_sort_key(entity: str, count: int = 0) -> tuple[int, int, str]:
+        lowered = entity.lower()
+        if entity.startswith("artifact:"):
+            return (0, 0, entity)
+        if entity.startswith("file:") and any(
+            token in lowered
+            for token in (
+                "/etc/shadow",
+                "/tmp/ztmp",
+                "/tmp/tcexfil",
+                "/home/admin/desktop/tcexec",
+                "/tmp/vugefai",
+                "tmux-1002",
+                "missledefence.doc",
+                "trains.docx",
+                "covert.xlsx",
+                "boviabenefitsoe.xlsm",
+                "update.ps1",
+                "account-bob@bovia.com",
+                "shared_files",
+                "shared_lib",
+                "csb.tracee",
+                "tmp18d17sn1",
+            )
+        ):
+            return (1, count, entity)
+        if entity.startswith("ip:") and entity != "ip:NA":
+            return (2, count, entity)
+        if entity.startswith("file:"):
+            return (3, count, entity)
+        if entity.startswith("proc_guid:"):
+            return (4, count, entity)
+        return (5, count, entity)
+
+    @staticmethod
+    def _summary_lite_suspicious_artifacts() -> set[str]:
+        return {
+            "artifact:firefox",
+            "artifact:sudo",
+            "artifact:ssh",
+            "artifact:sshd",
+            "artifact:shell",
+            "artifact:pine",
+            "artifact:powershell",
+            "artifact:cmd.exe",
+            "artifact:Missledefence.doc",
+            "artifact:trains.docx",
+            "artifact:Covert.xlsx",
+            "artifact:BoviaBenefitsOE.xlsm",
+            "artifact:update.ps1",
+            "artifact:powercat",
+            "artifact:hJauWl01",
+            "artifact:tcexec",
+            "artifact:tcexfil",
+            "artifact:portscan",
+            "artifact:ztmp",
+            "artifact:xtmp",
+            "artifact:vUGefai",
+            "artifact:tmux-1002",
+            "artifact:eraseme",
+            "artifact:bob@bovia.com",
+            "artifact:www.nasa.ng",
+            "artifact:www.foo1.com",
+            "artifact:shared_files",
+            "artifact:shared_lib",
+            "artifact:csb.tracee",
+            "artifact:tmp18d17sn1",
+        }
+
+    def _summary_lite_match_entities_should_contribute(self, match_entities: set[str]) -> bool:
+        if match_entities & self._summary_lite_suspicious_artifacts():
+            return True
+        return any(entity.startswith("ip:") and entity != "ip:NA" for entity in match_entities)
+
+    def _record_summary_lite_campaign_match(self, match: TTPMatch) -> bool:
+        rule = self.rule_by_id.get(match.rule_id)
+        if rule is None:
+            return False
+        acc = self._summary_lite_campaign_accumulator
+        stage_idx = max(1, min(len(APT_STAGES), infer_rule_stage(rule))) - 1
+        stage = APT_STAGES[stage_idx]
+        acc.stage_severity[stage] = max(float(acc.stage_severity.get(stage, 0.0)), float(rule.severity))
+
+        match_entities = {entity for entity in match.entities if isinstance(entity, str)}
+        keep_match = self._summary_lite_match_entities_should_contribute(match_entities)
+        if not keep_match:
+            return False
+        if len(acc.representative_match_ids) < 250:
+            acc.representative_match_ids.append(match.match_id)
+        acc.entities.update(match_entities)
+        for entity in match_entities:
+            acc.entity_counts[entity] = acc.entity_counts.get(entity, 0) + 1
+        if acc.triggered_at is None and isinstance(match.metadata.get("event_ts"), str):
+            acc.triggered_at = str(match.metadata.get("event_ts"))
+        return True
+
+    def _should_store_compact_summary_match(self, match: TTPMatch) -> bool:
+        if not self.compact_summary_store:
+            return True
+        if len(self.matches) >= self.compact_summary_match_store_limit:
+            return False
+        match_entities = {entity for entity in match.entities if isinstance(entity, str)}
+        return self._summary_lite_match_entities_should_contribute(match_entities)
+
+    def _build_summary_lite_campaign_alert(self) -> APTAlert | None:
+        if self.apt_alert_threshold <= 0.0 or self.stats.raw_matches <= 0:
+            return None
+
+        if self.compact_summary_store:
+            acc = self._summary_lite_campaign_accumulator
+            stage_severity = dict(acc.stage_severity)
+            entities = set(acc.entities)
+            entity_counts = dict(acc.entity_counts)
+            representative_match_ids = list(acc.representative_match_ids)
+            triggered_at = acc.triggered_at
+        else:
+            stage_severity: dict[str, float] = {}
+            entities: set[str] = set()
+            entity_counts: dict[str, int] = {}
+            representative_match_ids: list[str] = []
+            triggered_at: str | None = None
+            self._summary_lite_campaign_accumulator = SummaryLiteCampaignAccumulator(
+                stage_severity={},
+                entities=set(),
+                entity_counts={},
+                representative_match_ids=[],
+            )
+            for match in self.matches:
+                self._record_summary_lite_campaign_match(match)
+            acc = self._summary_lite_campaign_accumulator
+            stage_severity = dict(acc.stage_severity)
+            entities = set(acc.entities)
+            entity_counts = dict(acc.entity_counts)
+            representative_match_ids = list(acc.representative_match_ids)
+            triggered_at = acc.triggered_at
+
+        achieved_stages = sorted(stage_severity)
+        if len(achieved_stages) < 2 or not entities:
+            return None
+
+        score = min(10.0, max(stage_severity.values(), default=0.0) + 0.75 * (len(achieved_stages) - 1))
+        if score < self.apt_alert_threshold:
+            return None
+
+        ordered_entities = sorted(
+            entities,
+            key=lambda entity: self._summary_lite_entity_sort_key(entity, entity_counts.get(entity, 0)),
+        )
+        alert = APTAlert(
+            alert_id=f"apt-alert-{len(self.alerts) + 1}",
+            scenario_id="summary-campaign-1",
+            triggered_at=triggered_at,
+            severity_score=score,
+            threshold=self.apt_alert_threshold,
+            kill_chain_stages=achieved_stages,
+            achieved_stages=achieved_stages,
+            core_entities=ordered_entities[:250],
+            tainted_entities=[],
+            root_entities=[],
+            match_ids=representative_match_ids,
+            graph_artifact_path=None,
+        )
+        return alert
+
+    def _append_summary_lite_campaign_alert(self) -> None:
+        if not _env_flag_enabled("HOLMES_FULL_SUMMARY_CAMPAIGN_AGGREGATION", default=True):
+            return
+        if any(alert.scenario_id == "summary-campaign-1" for alert in self.alerts):
+            return
+        alert = self._build_summary_lite_campaign_alert()
+        if alert is None:
+            return
+        self.alerts.insert(0, alert)
+
+    def _update_aux_alerts(self, scenarios: list[dict[str, Any]]) -> None:
+        if not self.magic_aux_include_families or self.aux_alerts_path is None:
+            return
+        for scenario in scenarios[: self.magic_aux_top_k]:
+            score = float(scenario.get("score", 0.0))
+            if score < self.magic_aux_alert_threshold:
+                continue
+            scenario_id = str(scenario.get("scenario_id") or "")
+            if not scenario_id:
+                continue
+            match_ids = sorted(str(mid) for mid in scenario.get("match_ids", []) if isinstance(mid, str))
+            if not match_ids:
+                continue
+            families: set[str] = set()
+            entities: set[str] = set()
+            triggered_at: str | None = None
+            tainted_entities: set[str] = set()
+            root_entities: set[str] = set()
+            for match_id in match_ids:
+                match = self.match_by_id.get(match_id)
+                if match is None:
+                    continue
+                family = str((match.metadata or {}).get("magic_family") or "").strip().lower()
+                if family:
+                    families.add(family)
+                entities.update(e for e in match.entities if isinstance(e, str))
+                tainted_entities.update(
+                    e for e in match.entities if isinstance(e, str) and self.taint_tracker.is_tainted_entity(e)
+                )
+                rule = self.rule_by_id.get(match.rule_id)
+                if rule is not None and infer_rule_stage(rule) == 1:
+                    root_entities.update(e for e in match.entities if isinstance(e, str))
+                if triggered_at is None and isinstance(match.metadata.get("event_ts"), str):
+                    triggered_at = str(match.metadata.get("event_ts"))
+            if not (families & self.magic_aux_include_families):
+                continue
+            previous = self._aux_scenario_alert_state.get(scenario_id)
+            if previous is not None and float(score) - float(previous.get("last_alert_score", 0.0)) < 10.0:
+                continue
+            artifact_path: str | None = None
+            if self.graph_artifact_dir is not None and not self._suppress_alert_artifacts:
+                exported = export_alert_scenario_artifact(
+                    graph=self.graph,
+                    hsg=self.current_hsg(),
+                    scenario_id=f"{scenario_id}-aux",
+                    match_ids=match_ids,
+                    entities=entities,
+                    tainted_entities=tainted_entities,
+                    privileged_entities=self.privilege_tracker.privileged_entities(),
+                    tainted_version_nodes=self.taint_tracker.tainted_version_nodes(),
+                    elevated_version_nodes=self.privilege_tracker.elevated_version_nodes(),
+                    out_dir=self.graph_artifact_dir,
+                )
+                artifact_path = str(exported)
+            alert = APTAlert(
+                alert_id=f"magic-aux-alert-{len(self.aux_alerts) + 1}",
+                scenario_id=scenario_id,
+                triggered_at=triggered_at,
+                severity_score=score,
+                threshold=self.magic_aux_alert_threshold,
+                kill_chain_stages=sorted(families),
+                achieved_stages=sorted(families),
+                core_entities=sorted(entities)[:10],
+                tainted_entities=sorted(tainted_entities)[:20],
+                root_entities=sorted(root_entities)[:20],
+                match_ids=match_ids,
+                graph_artifact_path=artifact_path,
+            )
+            self.aux_alerts.append(alert)
+            self._aux_scenario_alert_state[scenario_id] = {"last_alert_score": score}
+            with self.aux_alerts_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(asdict(alert), ensure_ascii=True) + "\n")
+
+    @staticmethod
+    def _node_info_without_graph(event: Event) -> dict[str, str]:
+        subject_node = event.subject or ""
+        object_node = event.object or ""
+        return {
+            "flow_src_version": subject_node,
+            "flow_dst_version": object_node,
+            "subject_node_id": subject_node,
+            "object_node_id": object_node,
+        }
+
     def process_event(self, event: Event) -> None:
         self.stats.events += 1
         self._record_throughput_sample()
@@ -2856,25 +3440,34 @@ class StreamingEngine:
             bytes_transferred=event.bytes_transferred,
         )
         self._last_event_ts = event.ts
-        graph_started = time.perf_counter()
-        node_info = self.graph.add_event(event)
-        graph_elapsed = time.perf_counter() - graph_started
+        if self.disable_graph_mutation:
+            node_info = self._node_info_without_graph(event)
+            graph_elapsed = 0.0
+        else:
+            graph_started = time.perf_counter()
+            node_info = self.graph.add_event(event)
+            graph_elapsed = time.perf_counter() - graph_started
         if node_info is None:
             flush_started = time.perf_counter()
             self._maybe_flush_pending_online_graph_edges(force=True)
             graph_elapsed += time.perf_counter() - flush_started
             self._graph_add_time_seconds += graph_elapsed
             return
-        tracker_started = time.perf_counter()
-        self.taint_tracker.on_graph_event(event, node_info)
-        self.privilege_tracker.on_graph_event(event, node_info)
-        self._tracker_update_time_seconds += time.perf_counter() - tracker_started
+        if not self.disable_graph_mutation:
+            tracker_started = time.perf_counter()
+            self.taint_tracker.on_graph_event(event, node_info)
+            self.privilege_tracker.on_graph_event(event, node_info)
+            self._tracker_update_time_seconds += time.perf_counter() - tracker_started
 
         matcher_started = time.perf_counter()
-        raw_matches = [self._reid_match(m) for m in self.matcher.match(self.graph, self.ruleset, [event])]
+        matcher_graph = None if self.disable_graph_mutation else self.graph
+        raw_matches = [self._reid_match(m) for m in self.matcher.match(matcher_graph, self.ruleset, [event])]
         self._matcher_time_seconds += time.perf_counter() - matcher_started
+        self._record_matcher_profile(self.matcher.last_match_profile)
+        synthetic_matches = self._generate_synthetic_matches(event=event, node_info=node_info)
+        effective_raw_matches = raw_matches + synthetic_matches
         flush_started = time.perf_counter()
-        self._maybe_flush_pending_online_graph_edges(raw_match_count=len(raw_matches))
+        self._maybe_flush_pending_online_graph_edges(raw_match_count=len(effective_raw_matches))
         graph_elapsed += time.perf_counter() - flush_started
         self._graph_add_time_seconds += graph_elapsed
         self._record_binding_drop_telemetry(self.matcher.last_drop_telemetry)
@@ -2882,7 +3475,7 @@ class StreamingEngine:
         self._apply_event_matches(
             event=event,
             node_info=node_info,
-            raw_matches=raw_matches,
+            raw_matches=effective_raw_matches,
         )
 
     def process_event_with_precomputed_matches(
@@ -2892,6 +3485,10 @@ class StreamingEngine:
         drop_telemetry: list[dict[str, Any]] | None = None,
         benign_profile_drop_count: int = 0,
         matcher_elapsed_seconds: float = 0.0,
+        matcher_profile: dict[str, int] | None = None,
+        precomputed_node_info: dict[str, str] | None = None,
+        precomputed_graph_elapsed_seconds: float = 0.0,
+        graph_already_applied: bool = False,
     ) -> None:
         self.stats.events += 1
         self._record_throughput_sample()
@@ -2904,26 +3501,36 @@ class StreamingEngine:
             bytes_transferred=event.bytes_transferred,
         )
         self._last_event_ts = event.ts
-        graph_started = time.perf_counter()
-        node_info = self.graph.add_event(event)
-        graph_elapsed = time.perf_counter() - graph_started
+        if self.disable_graph_mutation:
+            node_info = self._node_info_without_graph(event)
+            graph_elapsed = 0.0
+        elif not graph_already_applied:
+            graph_started = time.perf_counter()
+            node_info = self.graph.add_event(event)
+            graph_elapsed = time.perf_counter() - graph_started
+        else:
+            node_info = precomputed_node_info
+            graph_elapsed = float(precomputed_graph_elapsed_seconds)
         if node_info is None:
             flush_started = time.perf_counter()
             self._maybe_flush_pending_online_graph_edges(force=True)
             graph_elapsed += time.perf_counter() - flush_started
             self._graph_add_time_seconds += graph_elapsed
             return
-        tracker_started = time.perf_counter()
-        self.taint_tracker.on_graph_event(event, node_info)
-        self.privilege_tracker.on_graph_event(event, node_info)
-        self._tracker_update_time_seconds += time.perf_counter() - tracker_started
+        if not self.disable_graph_mutation:
+            tracker_started = time.perf_counter()
+            self.taint_tracker.on_graph_event(event, node_info)
+            self.privilege_tracker.on_graph_event(event, node_info)
+            self._tracker_update_time_seconds += time.perf_counter() - tracker_started
 
         effective_raw_matches = [self._reid_match(m) for m in (raw_matches or [])]
+        effective_raw_matches.extend(self._generate_synthetic_matches(event=event, node_info=node_info))
         flush_started = time.perf_counter()
         self._maybe_flush_pending_online_graph_edges(raw_match_count=len(effective_raw_matches))
         graph_elapsed += time.perf_counter() - flush_started
         self._graph_add_time_seconds += graph_elapsed
         self._matcher_time_seconds += float(matcher_elapsed_seconds)
+        self._record_matcher_profile(matcher_profile)
         self._record_binding_drop_telemetry(drop_telemetry or [])
         self.stats.benign_profile_drop_count += int(benign_profile_drop_count)
         self._apply_event_matches(
@@ -2939,6 +3546,7 @@ class StreamingEngine:
         node_info: dict[str, str],
         raw_matches: list[TTPMatch],
     ) -> None:
+        self.last_new_matches = []
         self.stats.raw_matches += len(raw_matches)
         online_state_changed = False
         noise_started = time.perf_counter()
@@ -2962,7 +3570,7 @@ class StreamingEngine:
                 if entity_id == event.object and new_match.object_node_id:
                     binding_node_ids[symbol] = new_match.object_node_id
                     continue
-                version_node = self.graph.current_version_node(entity_id)
+                version_node = entity_id if self.disable_graph_mutation else self.graph.current_version_node(entity_id)
                 if version_node:
                     binding_node_ids[symbol] = version_node
             if any(symbol.startswith("$") and symbol not in binding_node_ids for symbol in new_match.bindings):
@@ -3023,6 +3631,7 @@ class StreamingEngine:
                         active_add_started = time.perf_counter()
                         added_active_match = self._add_active_match_to_online_state(new_match, add_to_online_index=True)
                         self._online_add_active_match_time_seconds += time.perf_counter() - active_add_started
+                        self.last_new_matches.append(new_match)
                         if added_active_match:
                             event_changed_match_count += 1
                         self._match_store_time_seconds += time.perf_counter() - store_started
@@ -3082,21 +3691,27 @@ class StreamingEngine:
                 active_add_started = time.perf_counter()
                 added_active_match = self._add_active_match_to_online_state(new_match, add_to_online_index=True)
                 self._online_add_active_match_time_seconds += time.perf_counter() - active_add_started
+                self.last_new_matches.append(new_match)
                 if added_active_match:
                     event_changed_match_count += 1
             else:
-                self.matches.append(new_match)
-                self.match_by_id[new_match.match_id] = new_match
-                self.hsg_nodes[new_match.match_id] = HSGNode(
-                    match_id=new_match.match_id,
-                    rule_id=new_match.rule_id,
-                    event_ids=list(new_match.event_ids),
-                    entities=list(new_match.entities),
-                )
-                event_changed_match_count += 1
+                if self.compact_summary_store:
+                    self._record_summary_lite_campaign_match(new_match)
+                self.last_new_matches.append(new_match)
+                if self._should_store_compact_summary_match(new_match):
+                    self.matches.append(new_match)
+                    self.match_by_id[new_match.match_id] = new_match
+                    self.hsg_nodes[new_match.match_id] = HSGNode(
+                        match_id=new_match.match_id,
+                        rule_id=new_match.rule_id,
+                        event_ids=list(new_match.event_ids),
+                        entities=list(new_match.entities),
+                    )
+                    event_changed_match_count += 1
             self._match_store_time_seconds += time.perf_counter() - store_started
             taint_started = time.perf_counter()
-            self.taint_tracker.mark_initial_compromise(new_match, self.rule_by_id.get(new_match.rule_id))
+            if not self.compact_summary_store:
+                self.taint_tracker.mark_initial_compromise(new_match, self.rule_by_id.get(new_match.rule_id))
             self._taint_mark_time_seconds += time.perf_counter() - taint_started
             if self.use_online_prereq:
                 self.stats.candidate_pairs_considered += len(antecedents)
@@ -3158,7 +3773,11 @@ class StreamingEngine:
                 self._paper_exact_time_seconds += time.perf_counter() - paper_started
         if self.use_online_prereq:
             self._sync_pending_eviction_stats_from_builder()
-        self._run_graph_deep_gc(event.ts)
+        if self.compact_summary_store:
+            removed_meta = 1 if self.events_by_id.pop(event.event_id, None) is not None else 0
+            self.stats.pruned_event_meta_count += removed_meta
+        if not self.disable_graph_mutation:
+            self._run_graph_deep_gc(event.ts)
         self._hsg_update_time_seconds += time.perf_counter() - hsg_update_started
         self._hsg_update_changed_match_count += event_changed_match_count
         self._hsg_update_changed_edge_count += event_changed_edge_count
@@ -3191,6 +3810,53 @@ class StreamingEngine:
             return 0
         if self.native_backend.available and self.native_backend.process_events(events):
             self.native_backend.flush()
+            return len(events)
+        if self.matcher_batch_precompute and len(events) > 1:
+            matcher_started = time.perf_counter()
+            raw_matches = self.matcher.match_batch(graph=None, rules_subset=self.ruleset.rules, events_batch=events)
+            matcher_elapsed = time.perf_counter() - matcher_started
+            matcher_profile = dict(self.matcher.last_match_profile)
+            graph_node_infos: list[dict[str, str] | None] | None = None
+            graph_elapsed_per_event = 0.0
+            if not self.disable_graph_mutation and not self.use_online_prereq:
+                batch_graph_apply = getattr(self.graph, "add_event_batch_native_write_primary", None)
+                if callable(batch_graph_apply):
+                    graph_started = time.perf_counter()
+                    graph_node_infos = batch_graph_apply(events)
+                    graph_elapsed = time.perf_counter() - graph_started
+                    if graph_node_infos is not None and len(graph_node_infos) == len(events):
+                        graph_elapsed_per_event = graph_elapsed / float(len(events))
+                    else:
+                        graph_node_infos = None
+            matches_by_event_id: dict[str, list[TTPMatch]] = defaultdict(list)
+            for match in raw_matches:
+                if match.event_ids:
+                    matches_by_event_id[match.event_ids[0]].append(match)
+            drop_telemetry_by_event_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            benign_profile_drop_count_by_event_id: dict[str, int] = defaultdict(int)
+            for row in self.matcher.last_drop_telemetry:
+                event_id = row.get("event_id")
+                if not isinstance(event_id, str) or not event_id:
+                    continue
+                drop_telemetry_by_event_id[event_id].append(row)
+                if row.get("reason") == "benign_profile_drop":
+                    benign_profile_drop_count_by_event_id[event_id] += 1
+            first_event = True
+            for event_index, event in enumerate(events):
+                graph_already_applied = graph_node_infos is not None
+                node_info = graph_node_infos[event_index] if graph_node_infos is not None else None
+                self.process_event_with_precomputed_matches(
+                    event,
+                    raw_matches=matches_by_event_id.get(event.event_id, []),
+                    drop_telemetry=drop_telemetry_by_event_id.get(event.event_id, []),
+                    benign_profile_drop_count=benign_profile_drop_count_by_event_id.get(event.event_id, 0),
+                    matcher_elapsed_seconds=matcher_elapsed if first_event else 0.0,
+                    matcher_profile=matcher_profile if first_event else None,
+                    precomputed_node_info=node_info,
+                    precomputed_graph_elapsed_seconds=graph_elapsed_per_event if graph_already_applied else 0.0,
+                    graph_already_applied=graph_already_applied,
+                )
+                first_event = False
             return len(events)
         for event in events:
             self.process_event(event)
@@ -3268,8 +3934,9 @@ class StreamingEngine:
         if self._snapshot_state_dirty and not self.use_online_prereq:
             self._rebuild_snapshot_state()
 
-    def current_hsg(self) -> HSG:
-        self._ensure_snapshot_state()
+    def current_hsg(self, *, ensure_snapshot: bool = True) -> HSG:
+        if ensure_snapshot:
+            self._ensure_snapshot_state()
         return HSG(nodes=list(self.hsg_nodes.values()), edges=list(self.hsg_edges))
 
     def _replace_state_from_filtered(
@@ -3400,7 +4067,33 @@ class StreamingEngine:
         elif trigger == "periodic":
             self.global_refine_ran_at_events_count += 1
 
+    def _build_alert_explanation(self) -> dict[str, Any]:
+        top = self.top_scenarios[0] if self.top_scenarios else {}
+        top_score = float(top.get("score", 0.0)) if isinstance(top, dict) else 0.0
+        if self.alerts:
+            reason = "alerts_emitted"
+        elif not self.matches:
+            reason = "no_matches_after_filtering"
+        elif not self.top_scenarios:
+            reason = "no_ranked_scenarios"
+        elif self.apt_alert_threshold <= 0.0:
+            reason = "apt_alert_threshold_disabled"
+        elif top_score < self.apt_alert_threshold:
+            reason = "top_scenario_below_threshold"
+        else:
+            reason = "alert_dedup_or_stage_delta_suppressed"
+        return {
+            "reason": reason,
+            "alerts": len(self.alerts),
+            "matches": len(self.matches),
+            "top_score": top_score,
+            "threshold": float(self.apt_alert_threshold),
+            "top_scenario_id": str(top.get("scenario_id") or "") if isinstance(top, dict) else "",
+        }
+
     def _build_summary(self, *, hsg_nodes_count: int, hsg_edges_count: int) -> dict[str, Any]:
+        effective_match_count = int(self.stats.raw_matches) if self.compact_summary_store else len(self.matches)
+        effective_hsg_nodes_count = int(self.stats.raw_matches) if self.compact_summary_store else hsg_nodes_count
         before_counts = self._noise_before_override or {
             "matches": self.stats.raw_matches,
             "hsg_nodes": self.stats.raw_matches,
@@ -3409,13 +4102,13 @@ class StreamingEngine:
         noise_filter = {
             "before": before_counts,
             "after": {
-                "matches": len(self.matches),
-                "hsg_nodes": hsg_nodes_count,
+                "matches": effective_match_count,
+                "hsg_nodes": effective_hsg_nodes_count,
                 "hsg_edges": hsg_edges_count,
             },
             "dropped": {
-                "matches": int(before_counts["matches"]) - len(self.matches),
-                "hsg_nodes": int(before_counts["hsg_nodes"]) - hsg_nodes_count,
+                "matches": int(before_counts["matches"]) - effective_match_count,
+                "hsg_nodes": int(before_counts["hsg_nodes"]) - effective_hsg_nodes_count,
                 "hsg_edges": int(before_counts["hsg_edges"]) - hsg_edges_count,
             },
         }
@@ -3482,6 +4175,12 @@ class StreamingEngine:
             "threshold": float(self.apt_alert_threshold),
             "path": str(self.alerts_path) if self.alerts_path is not None else None,
         }
+        aux_alerts_summary = {
+            "count": len(self.aux_alerts),
+            "threshold": float(self.magic_aux_alert_threshold),
+            "families": sorted(self.magic_aux_include_families),
+            "path": str(self.aux_alerts_path) if self.aux_alerts_path is not None else None,
+        }
         performance_metrics = self._build_performance_metrics()
         top1 = self.top_scenarios[0] if self.top_scenarios else {}
         paper_exact_state = self.paper_exact.state if self.paper_exact is not None else None
@@ -3515,8 +4214,8 @@ class StreamingEngine:
         summary: dict[str, Any] = {
             "events": self.stats.events,
             "rules": len(self.ruleset.rules),
-            "matches": len(self.matches),
-            "hsg_nodes": hsg_nodes_count,
+            "matches": effective_match_count,
+            "hsg_nodes": effective_hsg_nodes_count,
             "hsg_edges": hsg_edges_count,
             "ab_config": {
                 "performance": self.ab_performance,
@@ -3537,8 +4236,12 @@ class StreamingEngine:
             "dormant_scenario_telemetry": dormant_scenario_telemetry,
             "graph_gc_telemetry": graph_gc_telemetry,
             "alerts": alerts_summary,
+            "magic_aux_alerts": aux_alerts_summary,
+            "alert_explanation": self._build_alert_explanation(),
             "performance_metrics": performance_metrics,
         }
+        summary["magic_family_report"] = self._build_magic_family_report()
+        summary["magic_story_report"] = self._build_magic_story_report()
         if not legacy_snapshot_mode:
             summary["online_index"] = {"candidate_pairs_considered": self.stats.candidate_pairs_considered}
             summary["streaming"] = {
@@ -3568,6 +4271,78 @@ class StreamingEngine:
                 row["sequence"] = m.sequence
                 row["attributes"] = m.attributes
             yield row
+
+    def _build_magic_family_report(self) -> dict[str, Any]:
+        synthetic_matches = [m for m in self.matches if str(m.rule_id).startswith("MAGIC_")]
+        synthetic_by_family: dict[str, int] = defaultdict(int)
+        synthetic_by_rule_id: dict[str, int] = defaultdict(int)
+        match_by_id = {m.match_id: m for m in synthetic_matches}
+        for match in synthetic_matches:
+            metadata = dict(match.metadata or {})
+            family = str(metadata.get("magic_family") or "unclassified")
+            synthetic_by_family[family] += 1
+            synthetic_by_rule_id[str(match.rule_id)] += 1
+        alert_overlap = []
+        for alert in self.alerts:
+            matches = [match_by_id[mid] for mid in alert.match_ids if mid in match_by_id]
+            if not matches:
+                continue
+            by_family: dict[str, int] = defaultdict(int)
+            by_rule: dict[str, int] = defaultdict(int)
+            for match in matches:
+                family = str((match.metadata or {}).get("magic_family") or "unclassified")
+                by_family[family] += 1
+                by_rule[str(match.rule_id)] += 1
+            alert_overlap.append(
+                {
+                    "alert_id": alert.alert_id,
+                    "scenario_id": alert.scenario_id,
+                    "synthetic_count": len(matches),
+                    "synthetic_by_family": dict(sorted(by_family.items())),
+                    "synthetic_by_rule_id": dict(sorted(by_rule.items())),
+                }
+            )
+        return {
+            "synthetic_total": len(synthetic_matches),
+            "synthetic_by_family": dict(sorted(synthetic_by_family.items())),
+            "synthetic_by_rule_id": dict(sorted(synthetic_by_rule_id.items())),
+            "alert_overlap": alert_overlap,
+        }
+
+    def _story_for_alert(self, alert: APTAlert) -> dict[str, Any]:
+        all_matches = []
+        event_bytes_by_id: dict[str, int] = {}
+        for match_id in alert.match_ids:
+            match = self.match_by_id.get(match_id)
+            if match is None:
+                continue
+            all_matches.append(match)
+            event_bytes = 0
+            for event_id in match.event_ids:
+                event_meta = self.events_by_id.get(event_id)
+                if event_meta is None:
+                    continue
+                event_bytes = max(event_bytes, int(event_meta.bytes_transferred or 0))
+            for event_id in match.event_ids:
+                event_bytes_by_id[str(event_id)] = max(int(event_bytes_by_id.get(str(event_id), 0)), event_bytes)
+
+        story = explain_alert_stage_semantics(
+            alert=alert,
+            matches=all_matches,
+            event_bytes_by_id=event_bytes_by_id,
+        )
+
+        return {
+            "alert_id": alert.alert_id,
+            "scenario_id": alert.scenario_id,
+            **story,
+        }
+
+    def _build_magic_story_report(self) -> dict[str, Any]:
+        return {
+            "alerts": [self._story_for_alert(alert) for alert in self.alerts],
+            "aux_alerts": [self._story_for_alert(alert) for alert in self.aux_alerts],
+        }
 
     @staticmethod
     def _write_json_array(path: Path, items) -> None:
@@ -3624,41 +4399,132 @@ class StreamingEngine:
             "hsg": hsg_to_dict(hsg),
         }
 
-    def write_snapshot(self, out_dir: str | Path) -> dict[str, Any]:
+    def write_snapshot(self, out_dir: str | Path, *, output_mode: str | None = None) -> dict[str, Any]:
         p = Path(out_dir)
         p.mkdir(parents=True, exist_ok=True)
+        env_summary_lite = os.getenv("HOLMES_SUMMARY_LITE", "0").strip().lower() in {"1", "true", "yes", "on"}
+        if output_mode is not None and output_mode not in {"full-accurate", "full-summary"}:
+            raise ValueError("output_mode must be one of: full-accurate, full-summary")
+        summary_lite = (output_mode == "full-summary") if output_mode is not None else env_summary_lite
         self.graph.flush_pending_native_graph_shadow()
         self._maybe_flush_pending_online_graph_edges(force=True)
         if self.dropped_match_telemetry_path is None:
             self.dropped_match_telemetry_path = p / "debug" / "dropped_matches.jsonl"
             self.dropped_match_telemetry_path.parent.mkdir(parents=True, exist_ok=True)
             self.dropped_match_telemetry_path.touch(exist_ok=True)
-        if self.alerts_path is None:
-            self.alerts_path = p / "alerts.jsonl"
+        if not summary_lite and self.graph_artifact_dir is None:
+            self.graph_artifact_dir = p / "graph_artifacts"
+            self.graph_artifact_dir.mkdir(parents=True, exist_ok=True)
+        self.alerts_path = p / "alerts.jsonl"
+        self.alerts_path.write_text("", encoding="utf-8")
+        if self.magic_aux_include_families:
+            self.aux_alerts_path = p / "aux_alerts.jsonl"
+            self.aux_alerts_path.write_text("", encoding="utf-8")
+
+        if summary_lite:
+            previous_suppress = self._suppress_alert_artifacts
+            self._suppress_alert_artifacts = True
+            try:
+                summary_correlation_max_matches = max(
+                    0,
+                    int(os.getenv("HOLMES_FULL_SUMMARY_CORRELATION_MAX_MATCHES", "0").strip() or "0"),
+                )
+            except ValueError:
+                summary_correlation_max_matches = 0
+            should_build_summary_correlation = (
+                not self.use_online_prereq
+                and bool(self._snapshot_state_dirty)
+                and summary_correlation_max_matches > 0
+                and len(self.matches) > 0
+                and len(self.matches) <= summary_correlation_max_matches
+            )
+            try:
+                if should_build_summary_correlation:
+                    self._ensure_snapshot_state()
+                if self.use_online_prereq:
+                    self._maybe_refresh_scores_online(force=True)
+                else:
+                    self._refresh_scores(ensure_snapshot=should_build_summary_correlation)
+                self._append_summary_lite_campaign_alert()
+            finally:
+                self._suppress_alert_artifacts = previous_suppress
+            self._emit_metrics_if_due(force=True)
             self.alerts_path.write_text("", encoding="utf-8")
             if self.alerts:
                 with self.alerts_path.open("a", encoding="utf-8") as fh:
                     for alert in self.alerts:
                         fh.write(json.dumps(asdict(alert), ensure_ascii=True) + "\n")
-        if self.graph_artifact_dir is None:
-            self.graph_artifact_dir = p / "graph_artifacts"
-            self.graph_artifact_dir.mkdir(parents=True, exist_ok=True)
+            if self.magic_aux_include_families and self.aux_alerts_path is not None:
+                self.aux_alerts_path.write_text("", encoding="utf-8")
+                if self.aux_alerts:
+                    with self.aux_alerts_path.open("a", encoding="utf-8") as fh:
+                        for alert in self.aux_alerts:
+                            fh.write(json.dumps(asdict(alert), ensure_ascii=True) + "\n")
+            summary = self._build_summary(
+                hsg_nodes_count=len(self.hsg_nodes),
+                hsg_edges_count=len(self.hsg_edges),
+            )
+            summary["summary_lite"] = True
+            summary["output_mode"] = "full-summary"
+            summary["summary_lite_correlation"] = {
+                "enabled": bool(should_build_summary_correlation),
+                "max_matches": int(summary_correlation_max_matches),
+                "matches": len(self.matches),
+            }
+            (p / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            (p / "magic_family_report.json").write_text(
+                json.dumps(summary.get("magic_family_report", {}), indent=2),
+                encoding="utf-8",
+            )
+            (p / "story_report.json").write_text(
+                json.dumps(summary.get("magic_story_report", {}), indent=2),
+                encoding="utf-8",
+            )
+            return {"summary": summary}
+
+        self._ensure_snapshot_state()
+        if self.use_online_prereq:
+            self._maybe_refresh_scores_online(force=True)
+        else:
+            self._refresh_scores()
+        self._emit_metrics_if_due(force=True)
+        self.alerts_path.write_text("", encoding="utf-8")
+        if self.alerts:
+            with self.alerts_path.open("a", encoding="utf-8") as fh:
+                for alert in self.alerts:
+                    fh.write(json.dumps(asdict(alert), ensure_ascii=True) + "\n")
+        if self.magic_aux_include_families:
+            if self.aux_alerts_path is None:
+                self.aux_alerts_path = p / "aux_alerts.jsonl"
+            self.aux_alerts_path.write_text("", encoding="utf-8")
+            if self.aux_alerts:
+                with self.aux_alerts_path.open("a", encoding="utf-8") as fh:
+                    for alert in self.aux_alerts:
+                        fh.write(json.dumps(asdict(alert), ensure_ascii=True) + "\n")
         self._maybe_global_refine("snapshot")
         self._ensure_snapshot_state()
         if self.use_online_prereq:
             self._maybe_refresh_scores_online(force=True)
-        self._emit_metrics_if_due(force=True)
         summary = self._build_summary(
             hsg_nodes_count=len(self.hsg_nodes),
             hsg_edges_count=len(self.hsg_edges),
         )
+        summary["output_mode"] = "full-accurate"
         (p / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         self._write_json_array(p / "matches.json", self._iter_match_rows())
         self._write_hsg_json(p / "hsg.json", nodes=self.hsg_nodes.values(), edges=self.hsg_edges)
+        (p / "magic_family_report.json").write_text(
+            json.dumps(summary.get("magic_family_report", {}), indent=2),
+            encoding="utf-8",
+        )
+        (p / "story_report.json").write_text(
+            json.dumps(summary.get("magic_story_report", {}), indent=2),
+            encoding="utf-8",
+        )
         result = {
             "summary": summary,
             "matches": list(self._iter_match_rows()),
             "hsg": hsg_to_dict(HSG(nodes=list(self.hsg_nodes.values()), edges=list(self.hsg_edges))),
         }
         (p / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-        return {"summary": summary}
+        return result

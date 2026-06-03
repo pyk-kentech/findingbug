@@ -1,0 +1,985 @@
+rules:
+- rule_id: DARPA_WEB_SHELL_DROP
+  name: DARPA E3 web shell or suspicious file drop
+  apt_stage: Initial Compromise
+  stage: 1
+  severity: 7
+  cvss: 7.5
+  event_predicate:
+    event_type: event_write
+  prerequisites: []
+  match_logic:
+    engine: sigma
+    condition:
+      compiled:
+        type: logical
+        operator: AND
+        operands:
+        - type: selector_ref
+          selector: rel_write
+        - type: selector_group
+          quantifier: COUNT
+          count: 1
+          selectors:
+          - sel_var_www
+          - sel_tmp_drop
+    selectors:
+      rel_write:
+        type: object
+        items:
+        - type: field_match
+          field: cdr.semantic_relations
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: write
+      sel_var_www:
+        type: object
+        items:
+        - type: field_match
+          field: object
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: file:/var/www/
+      sel_tmp_drop:
+        type: object
+        items:
+        - type: field_match
+          field: object
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: file:/tmp/
+  metadata:
+    attack_metadata_source: darpa_tc_e3_manual_research_mapping
+    mitre_tactics:
+    - persistence
+    mitre_techniques:
+    - T1505.003
+    label_eligible: true
+- rule_id: DARPA_NGINX_FIREFOX_EXEC
+  name: DARPA E3 nginx or firefox execution
+  apt_stage: Initial Compromise
+  stage: 1
+  severity: 8
+  cvss: 8.5
+  event_predicate:
+    event_type: event_execute
+  prerequisites: []
+  match_logic:
+    engine: sigma
+    condition:
+      compiled:
+        type: logical
+        operator: AND
+        operands:
+        - type: selector_ref
+          selector: rel_execute
+        - type: selector_group
+          quantifier: COUNT
+          count: 1
+          selectors:
+          - sel_nginx
+          - sel_nginx_cmd
+          - sel_nginx_target
+          - sel_firefox
+          - sel_firefox_cmd
+          - sel_firefox_target
+    selectors:
+      rel_execute:
+        type: object
+        items:
+        - type: field_match
+          field: cdr.semantic_relations
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: execute
+      sel_nginx:
+        type: object
+        items:
+        - type: field_match
+          field: Image
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: nginx
+      sel_nginx_cmd:
+        type: object
+        items:
+        - type: field_match
+          field: CommandLine
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: nginx
+      sel_nginx_target:
+        type: object
+        items:
+        - type: field_match
+          field: TargetImage
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: nginx
+      sel_firefox:
+        type: object
+        items:
+        - type: field_match
+          field: Image
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: firefox
+      sel_firefox_cmd:
+        type: object
+        items:
+        - type: field_match
+          field: CommandLine
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: firefox
+      sel_firefox_target:
+        type: object
+        items:
+        - type: field_match
+          field: TargetImage
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: firefox
+  metadata:
+    attack_metadata_source: darpa_tc_e3_manual_research_mapping
+    mitre_tactics:
+    - initial-access
+    - execution
+    mitre_techniques:
+    - T1190
+    - T1204.002
+    label_eligible: true
+- rule_id: DARPA_SUSPICIOUS_SHELL_EXEC
+  name: DARPA E3 suspicious shell execution
+  apt_stage: Establish Foothold
+  stage: 2
+  severity: 7
+  cvss: 7.0
+  event_predicate:
+    event_type: event_execute
+  prerequisites:
+  - shared_entity
+  - graph_path
+  - type: path_factor
+    max_path_factor: 3
+  match_logic:
+    engine: sigma
+    condition:
+      compiled:
+        type: logical
+        operator: AND
+        operands:
+        - type: selector_ref
+          selector: rel_execute
+        - type: selector_group
+          quantifier: COUNT
+          count: 1
+          selectors:
+          - sel_bash
+          - sel_sh
+    selectors:
+      rel_execute:
+        type: object
+        items:
+        - type: field_match
+          field: cdr.semantic_relations
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: execute
+      sel_bash:
+        type: object
+        items:
+        - type: field_match
+          field: Image
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: /bin/bash
+      sel_sh:
+        type: object
+        items:
+        - type: field_match
+          field: Image
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: /bin/sh
+  metadata:
+    attack_metadata_source: darpa_tc_e3_manual_research_mapping
+    mitre_tactics:
+    - execution
+    mitre_techniques:
+    - T1059.004
+    label_eligible: true
+- rule_id: DARPA_PRIV_ESC_SU_SUDO
+  name: DARPA E3 sudo or su privilege escalation
+  apt_stage: Privilege Escalation
+  stage: 4
+  severity: 9
+  cvss: 9.0
+  bypass_benign_filter: true
+  event_predicate:
+    event_types:
+    - event_execute
+    - event_clone
+  prerequisites:
+  - shared_entity
+  - graph_path
+  - type: path_factor
+    max_path_factor: 3
+  match_logic:
+    engine: sigma
+    condition:
+      compiled:
+        type: logical
+        operator: AND
+        operands:
+        - type: logical
+          operator: OR
+          operands:
+          - type: selector_ref
+            selector: rel_execute
+          - type: selector_ref
+            selector: rel_spawn
+        - type: selector_group
+          quantifier: COUNT
+          count: 1
+          selectors:
+          - sel_sudo_image
+          - sel_sudo
+          - sel_sudo_target
+          - sel_su_image
+          - sel_su
+          - sel_su_target
+    selectors:
+      rel_execute:
+        type: object
+        items:
+        - type: field_match
+          field: cdr.semantic_relations
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: execute
+      rel_spawn:
+        type: object
+        items:
+        - type: field_match
+          field: cdr.semantic_relations
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: spawn
+      sel_sudo_image:
+        type: object
+        items:
+        - type: field_match
+          field: Image
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: sudo
+      sel_sudo:
+        type: object
+        items:
+        - type: field_match
+          field: CommandLine
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: sudo
+      sel_sudo_target:
+        type: object
+        items:
+        - type: field_match
+          field: TargetImage
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: sudo
+      sel_su_image:
+        type: object
+        items:
+        - type: field_match
+          field: Image
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: su
+      sel_su:
+        type: object
+        items:
+        - type: field_match
+          field: CommandLine
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: ' su '
+      sel_su_target:
+        type: object
+        items:
+        - type: field_match
+          field: TargetImage
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: su
+  metadata:
+    attack_metadata_source: darpa_tc_e3_manual_research_mapping
+    mitre_tactics:
+    - privilege-escalation
+    mitre_techniques:
+    - T1548.003
+    label_eligible: true
+- rule_id: DARPA_PRIV_ESC_MEM_EXEC
+  name: DARPA E3 executable memory permission change
+  apt_stage: Privilege Escalation
+  stage: 4
+  severity: 9
+  cvss: 9.5
+  bypass_benign_filter: true
+  event_predicate:
+    event_type: event_mmap
+  prerequisites:
+  - shared_entity
+  - graph_path
+  - type: path_factor
+    max_path_factor: 2
+  match_logic:
+    engine: sigma
+    condition:
+      compiled:
+        type: logical
+        operator: AND
+        operands:
+        - type: selector_ref
+          selector: rel_mem_exec
+        - type: logical
+          operator: OR
+          operands:
+          - type: selector_ref
+            selector: sel_mem
+          - type: selector_ref
+            selector: sel_theia_mmap
+        - type: selector_group
+          quantifier: COUNT
+          count: 1
+          selectors:
+          - sel_suspicious_image
+          - sel_suspicious_cmd
+    selectors:
+      rel_mem_exec:
+        type: object
+        items:
+        - type: field_match
+          field: cdr.semantic_relations
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: make_mem_exec
+      sel_mem:
+        type: object
+        items:
+        - type: field_match
+          field: object
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: 'mem:'
+      sel_theia_mmap:
+        type: object
+        items:
+        - type: field_match
+          field: event_type
+          value:
+            type: literal
+            value: event_mmap
+      sel_suspicious_image:
+        type: object
+        items:
+        - type: field_match
+          field: Image
+          modifiers:
+          - regex
+          value:
+            type: literal
+            value: (sudo|sshd)
+      sel_suspicious_cmd:
+        type: object
+        items:
+        - type: field_match
+          field: CommandLine
+          modifiers:
+          - regex
+          value:
+            type: literal
+            value: (sudo|sshd)
+  metadata:
+    attack_metadata_source: darpa_tc_e3_manual_research_mapping
+    mitre_tactics:
+    - defense-evasion
+    - privilege-escalation
+    mitre_techniques:
+    - T1055
+    label_eligible: true
+- rule_id: DARPA_RECON_SHADOW_READ
+  name: DARPA E3 /etc/shadow access
+  apt_stage: Internal Recon
+  stage: 3
+  severity: 8
+  cvss: 8.0
+  event_predicate:
+    event_type: event_read
+  prerequisites:
+  - shared_entity
+  - graph_path
+  - type: path_factor
+    max_path_factor: 3
+  match_logic:
+    engine: sigma
+    condition:
+      compiled:
+        type: logical
+        operator: AND
+        operands:
+        - type: selector_ref
+          selector: rel_read
+        - type: selector_ref
+          selector: sel_shadow
+    selectors:
+      rel_read:
+        type: object
+        items:
+        - type: field_match
+          field: cdr.semantic_relations
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: read
+      sel_shadow:
+        type: object
+        items:
+        - type: field_match
+          field: object
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: /etc/shadow
+  metadata:
+    attack_metadata_source: darpa_tc_e3_manual_research_mapping
+    mitre_tactics:
+    - credential-access
+    mitre_techniques:
+    - T1003.008
+    label_eligible: true
+- rule_id: DARPA_RECON_SSH_KEY_READ
+  name: DARPA E3 SSH key access
+  apt_stage: Internal Recon
+  stage: 3
+  severity: 8
+  cvss: 8.0
+  event_predicate:
+    event_type: event_read
+  prerequisites:
+  - shared_entity
+  - graph_path
+  - type: path_factor
+    max_path_factor: 3
+  match_logic:
+    engine: sigma
+    condition:
+      compiled:
+        type: logical
+        operator: AND
+        operands:
+        - type: selector_ref
+          selector: rel_read
+        - type: selector_ref
+          selector: sel_ssh
+    selectors:
+      rel_read:
+        type: object
+        items:
+        - type: field_match
+          field: cdr.semantic_relations
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: read
+      sel_ssh:
+        type: object
+        items:
+        - type: field_match
+          field: object
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: .ssh
+  metadata:
+    attack_metadata_source: darpa_tc_e3_manual_research_mapping
+    mitre_tactics:
+    - credential-access
+    mitre_techniques:
+    - T1552.004
+    label_eligible: true
+- rule_id: DARPA_EXFIL_REMOTE_CONNECT
+  name: DARPA E3 suspicious outbound connection
+  apt_stage: Exfiltration
+  stage: 6
+  severity: 9
+  cvss: 9.0
+  bypass_benign_filter: true
+  event_predicate:
+    event_type: event_connect
+  prerequisites:
+  - shared_entity
+  - graph_path
+  - type: path_factor
+    max_path_factor: 4
+  match_logic:
+    engine: sigma
+    condition:
+      compiled:
+        type: logical
+        operator: AND
+        operands:
+        - type: selector_ref
+          selector: rel_connect
+        - type: selector_ref
+          selector: sel_ip
+        - type: logical
+          operator: NOT
+          operands:
+          - type: selector_ref
+            selector: sel_ip_na
+    selectors:
+      rel_connect:
+        type: object
+        items:
+        - type: field_match
+          field: cdr.semantic_relations
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: connect
+      sel_ip:
+        type: object
+        items:
+        - type: field_match
+          field: object
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: 'ip:'
+      sel_ip_na:
+        type: object
+        items:
+        - type: field_match
+          field: object
+          value:
+            type: literal
+            value: ip:NA
+  metadata:
+    attack_metadata_source: darpa_tc_e3_manual_research_mapping
+    mitre_tactics:
+    - command-and-control
+    mitre_techniques:
+    - T1071
+    label_eligible: true
+- rule_id: DARPA_THEIA_FIREFOX_LARGE_SEND_EXFIL
+  name: DARPA THEIA Firefox large outbound send
+  apt_stage: Exfiltration
+  stage: 6
+  severity: 9
+  cvss: 9.0
+  bypass_benign_filter: true
+  event_predicate:
+    event_type: event_sendto
+  prerequisites:
+  - shared_entity
+  - graph_path
+  - type: path_factor
+    max_path_factor: 4
+  match_logic:
+    engine: sigma
+    condition:
+      compiled:
+        type: logical
+        operator: AND
+        operands:
+        - type: selector_ref
+          selector: sel_sendto
+        - type: selector_ref
+          selector: sel_ip
+        - type: logical
+          operator: NOT
+          operands:
+          - type: selector_ref
+            selector: sel_ip_na
+        - type: selector_group
+          quantifier: COUNT
+          count: 1
+          selectors:
+          - sel_firefox_image
+          - sel_firefox_cmd
+        - type: selector_ref
+          selector: sel_large_bytes
+    selectors:
+      sel_sendto:
+        type: object
+        items:
+        - type: field_match
+          field: event_type
+          value:
+            type: literal
+            value: event_sendto
+      sel_ip:
+        type: object
+        items:
+        - type: field_match
+          field: object
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: 'ip:'
+      sel_ip_na:
+        type: object
+        items:
+        - type: field_match
+          field: object
+          value:
+            type: literal
+            value: ip:NA
+      sel_firefox_image:
+        type: object
+        items:
+        - type: field_match
+          field: Image
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: firefox
+      sel_firefox_cmd:
+        type: object
+        items:
+        - type: field_match
+          field: CommandLine
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: firefox
+      sel_large_bytes:
+        type: object
+        items:
+        - type: field_match
+          field: bytes_transferred
+          modifiers:
+          - gte
+          value:
+            type: literal
+            value: 1000
+  metadata:
+    attack_metadata_source: darpa_tc_e3_manual_research_mapping
+    mitre_tactics:
+    - exfiltration
+    mitre_techniques:
+    - T1041
+    label_eligible: true
+- rule_id: DARPA_TRACE_STAGED_PAYLOAD_FILE
+  name: DARPA TRACE staged payload file
+  apt_stage: Initial Compromise
+  stage: 1
+  severity: 8
+  cvss: 8.0
+  bypass_benign_filter: true
+  event_predicate:
+    event_types:
+    - event_create_object
+    - event_write
+    - event_open
+    - event_read
+    - event_close
+    - event_unlink
+  prerequisites: []
+  match_logic:
+    engine: sigma
+    condition:
+      compiled:
+        type: logical
+        operator: AND
+        operands:
+        - type: selector_ref
+          selector: sel_trace
+        - type: selector_ref
+          selector: sel_trace_payload
+    selectors:
+      sel_trace:
+        type: object
+        items:
+        - type: field_match
+          field: ta1_parser
+          value:
+            type: literal
+            value: trace
+      sel_trace_payload:
+        type: object
+        items:
+        - type: field_match
+          field: object
+          modifiers:
+          - regex
+          value:
+            type: literal
+            value: (?i)(/tmp/ztmp|/var/log/xtmp|/dev/shm/org\.chromium\.xtmp|/home/admin/Desktop/tcexec)
+  metadata:
+    attack_metadata_source: darpa_tc_e3_manual_research_mapping
+    mitre_tactics:
+    - command-and-control
+    mitre_techniques:
+    - T1105
+    label_eligible: true
+- rule_id: DARPA_TRACE_TCE_EXEC
+  name: DARPA TRACE tcexec execution
+  apt_stage: Establish Foothold
+  stage: 2
+  severity: 8
+  cvss: 8.0
+  bypass_benign_filter: true
+  event_predicate:
+    event_types:
+    - event_execute
+    - event_loadlibrary
+    - event_open
+    - event_mmap
+  prerequisites: []
+  match_logic:
+    engine: sigma
+    condition:
+      compiled:
+        type: logical
+        operator: AND
+        operands:
+        - type: selector_ref
+          selector: sel_trace
+        - type: selector_group
+          quantifier: COUNT
+          count: 1
+          selectors:
+          - sel_cmd
+          - sel_image
+          - sel_object
+    selectors:
+      sel_trace:
+        type: object
+        items:
+        - type: field_match
+          field: ta1_parser
+          value:
+            type: literal
+            value: trace
+      sel_cmd:
+        type: object
+        items:
+        - type: field_match
+          field: CommandLine
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: tcexec
+      sel_image:
+        type: object
+        items:
+        - type: field_match
+          field: Image
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: tcexec
+      sel_object:
+        type: object
+        items:
+        - type: field_match
+          field: object
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: tcexec
+  metadata:
+    attack_metadata_source: darpa_tc_e3_manual_research_mapping
+    mitre_tactics:
+    - execution
+    mitre_techniques:
+    - T1059
+    label_eligible: true
+- rule_id: DARPA_TRACE_TCEXFIL_FILE
+  name: DARPA TRACE tcexfil write
+  apt_stage: Exfiltration
+  stage: 6
+  severity: 8
+  cvss: 8.0
+  bypass_benign_filter: true
+  event_predicate:
+    event_types:
+    - event_create_object
+    - event_write
+    - event_close
+  prerequisites: []
+  match_logic:
+    engine: sigma
+    condition:
+      compiled:
+        type: logical
+        operator: AND
+        operands:
+        - type: selector_ref
+          selector: sel_trace
+        - type: selector_ref
+          selector: sel_tcexfil
+    selectors:
+      sel_trace:
+        type: object
+        items:
+        - type: field_match
+          field: ta1_parser
+          value:
+            type: literal
+            value: trace
+      sel_tcexfil:
+        type: object
+        items:
+        - type: field_match
+          field: object
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: /tmp/tcexfil
+  metadata:
+    attack_metadata_source: darpa_tc_e3_manual_research_mapping
+    mitre_tactics:
+    - exfiltration
+    mitre_techniques:
+    - T1041
+    label_eligible: true
+- rule_id: DARPA_TRACE_PORTSCAN_COMMAND
+  name: DARPA TRACE portscan command
+  apt_stage: Internal Recon
+  stage: 3
+  severity: 8
+  cvss: 8.0
+  bypass_benign_filter: true
+  event_predicate:
+    event_types:
+    - event_execute
+    - event_loadlibrary
+    - event_open
+    - event_mmap
+  prerequisites: []
+  match_logic:
+    engine: sigma
+    condition:
+      compiled:
+        type: logical
+        operator: AND
+        operands:
+        - type: selector_ref
+          selector: sel_trace
+        - type: selector_group
+          quantifier: COUNT
+          count: 1
+          selectors:
+          - sel_cmd
+          - sel_image
+          - sel_object
+    selectors:
+      sel_trace:
+        type: object
+        items:
+        - type: field_match
+          field: ta1_parser
+          value:
+            type: literal
+            value: trace
+      sel_cmd:
+        type: object
+        items:
+        - type: field_match
+          field: CommandLine
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: portscan
+      sel_image:
+        type: object
+        items:
+        - type: field_match
+          field: Image
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: portscan
+      sel_object:
+        type: object
+        items:
+        - type: field_match
+          field: object
+          modifiers:
+          - contains
+          value:
+            type: literal
+            value: portscan
+  metadata:
+    attack_metadata_source: darpa_tc_e3_manual_research_mapping
+    mitre_tactics:
+    - discovery
+    mitre_techniques:
+    - T1046
+    label_eligible: true
